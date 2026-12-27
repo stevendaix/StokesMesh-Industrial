@@ -172,6 +172,7 @@ Surfaces (STL files instead of a case)
 
 Files
   export      [--su2 file] [--fluent file] [--cgns file]
+              [--fluent-zones] [--solid-zones a,b]    experimental; rejects mixed-material interior faces
 ";
 
 struct Args {
@@ -183,11 +184,11 @@ struct Args {
 fn words_after(option: &str) -> Option<usize> {
     Some(match option {
         "--box" | "--turn" | "--body" | "--improve" | "--on" => 2,
-        "--hold-boundary" | "--join" | "--times" | "--stop" | "--thin" | "--both-ends" | "--standard-shapes" | "--hex-core" | "--tetrahedra" | "--all-hex" | "--apart" | "--as-made" | "--quads" | "--only-surface" | "--regions-apart" | "--outer-only" | "--region" | "--check" | "--dry" | "--ascii" => 0,
+        "--hold-boundary" | "--join" | "--times" | "--stop" | "--thin" | "--both-ends" | "--standard-shapes" | "--hex-core" | "--tetrahedra" | "--all-hex" | "--apart" | "--as-made" | "--quads" | "--only-surface" | "--regions-apart" | "--outer-only" | "--region" | "--check" | "--dry" | "--ascii" | "--fluent-zones" => 0,
         "-o" | "--worst" | "--json" | "--walls" | "--square" | "--mesh" | "--outer" | "--room" | "--rows" | "--layers" | "--cell-zone" | "--patch" | "--scale"
         | "--about" | "--by" | "--mirror" | "--count" | "--tolerance" | "--thickness" | "--ratio" | "--along"
         | "--angle" | "--name" | "--into" | "--point" | "--normal" | "--zone" | "--patches" | "--type" | "--su2"
-        | "--fluent" | "--cgns" | "--non-orthogonality" | "--skewness" | "--pyramid" | "--passes" | "--around"
+        | "--fluent" | "--solid-zones" | "--cgns" | "--non-orthogonality" | "--skewness" | "--pyramid" | "--passes" | "--around"
         | "--hold" | "--within" | "--wall" | "--regions" | "--direction" | "--surface" | "--size" | "--gap" | "--inside" | "--length" | "--bend" | "--shortest" | "--radius" | "--to" | "--first" | "--zones" | "--most" | "--symmetry" | "--cores" | "--mark" | "--flat"
         | "--with" | "--bare" | "--cover" | "--gmsh" | "--growth" | "--largest" | "--near" | "--merge" | "--holes" | "--pieces" | "--levels" | "--labels" => 1,
         _ => return None,
@@ -978,7 +979,16 @@ fn run() -> Result<()> {
                 save(path, export::su2(&mesh)?.as_bytes())?;
             }
             if let Some(path) = args.get("--fluent") {
-                save(path, export::fluent(&mesh).as_bytes())?;
+                if args.has("--solid-zones") && !args.has("--fluent-zones") {
+                    return Err("--solid-zones requires --fluent-zones".into());
+                }
+                let solids: Vec<&str> = args.get("--solid-zones").map(|s| s.split(',').collect()).unwrap_or_default();
+                let text = if args.has("--fluent-zones") {
+                    export::fluent_regions(&mesh, &solids)?
+                } else {
+                    export::fluent(&mesh)
+                };
+                save(path, text.as_bytes())?;
             }
             if let Some(path) = args.get("--cgns") {
                 save(path, &export::cgns_file(&mesh)?)?;

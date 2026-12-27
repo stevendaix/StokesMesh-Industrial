@@ -1,3 +1,29 @@
+# StokesMesh-Industrial
+
+Independent GPL-licensed engineering fork of [StokesMesh](https://github.com/dhanninacs/StokesMesh), based on upstream commit `6e50bf265d2b2828c6fee04e45e2f34f58863260`. Original history, notices and [COPYING](COPYING) are retained. This project is not affiliated with the upstream author, Ansys, or OpenFOAM.
+
+## Industrial bootstrap (experimental)
+
+- Rust volumetric meshing first; historical cfMesh/OpenFOAM C++ remains available.
+- Python CLI orchestration and a Gmsh/OpenCASCADE surface adapter for STEP, IGES and BREP (one closed solid only; IGES still needs an integration fixture).
+- Experimental Fluent cell-zone export: explicit fluid/solid assignment, complete partition, connectivity renumbering. **Mixed-material internal faces and unsupported boundary types are rejected**, not silently converted. CHT wall/shadow export and actual Fluent import qualification are outstanding.
+- Windows/Linux independent Rust CI and optional CAD integration tests.
+
+See [industrial roadmap](docs/INDUSTRIAL-ROADMAP.md) and [usage](industrial/README.md).
+
+```bash
+cargo build --release --locked --manifest-path rust/Cargo.toml
+cargo test --release --locked --manifest-path rust/Cargo.toml
+python -m pip install "./industrial[cad]"
+python -m unittest discover -s industrial/tests -v
+```
+
+For C++ builds, follow the original upstream instructions below. No commercial CAD or Fluent Meshing license is required to build the open-source components; actual validation with Fluent needs access to Fluent. No production qualification is claimed.
+
+---
+
+## Original upstream documentation (retained)
+
 <h1 align="center">StokesMesh</h1>
 
 <p align="center">

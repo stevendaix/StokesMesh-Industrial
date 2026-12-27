@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stokesmesh-industrial"
+version = "0.1.0"
+requires-python = ">=3.10"
+license = {text = "GPL-3.0-or-later"}
+description = "Python CAD and CLI orchestration for StokesMesh"
+[project.optional-dependencies]
+cad = ["gmsh==4.15.2"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["stokesmesh_industrial*"]
