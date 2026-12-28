@@ -127,11 +127,21 @@ fn errors(text: &str) -> String {
     if lines.is_empty() { "see its log".to_string() } else { lines.join("; ") }
 }
 
+// A failed retry must not consume the output of an earlier Gmsh run.
+fn remove_previous_mesh(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot remove previous {}: {e}", path.display())),
+    }
+}
+
 /// The mesh Gmsh makes from a script, and what it said.
 fn run(folder: &Path, program: &str, name: &str, dimension: &str, script: &str) -> Result<(Vec<u8>, String)> {
     let fail = |e: std::io::Error| format!("Cannot write in {}: {e}", folder.display());
     let (geo, msh) = (format!("{name}.geo"), format!("{name}ed.msh"));
     std::fs::write(folder.join(&geo), script).map_err(fail)?;
+    remove_previous_mesh(&folder.join(&msh))?;
     let program = find(program);
     let log = Command::new(&program)
         .args([&geo, dimension, "-nt", &par::threads().to_string(), "-o", &msh, "-v", "4"])
@@ -212,4 +222,29 @@ pub fn read<const N: usize>(bytes: &[u8], points: &mut Vec<V3>, sent: &[V3], use
         }
     }
     Some(cells)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previous_gmsh_output_cannot_be_reused() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = std::env::temp_dir().join(format!("stokesmesh-gmsh-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let output = folder.join("filled.msh");
+        std::fs::write(&output, b"stale mesh").unwrap();
+        let removed = remove_previous_mesh(&output);
+        let absent = !output.exists();
+        let missing_ok = remove_previous_mesh(&output);
+        // An output that cannot be removed must prevent the next run.
+        std::fs::create_dir(&output).unwrap();
+        let blocked = remove_previous_mesh(&output);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(removed.is_ok());
+        assert!(absent);
+        assert!(missing_ok.is_ok());
+        assert!(blocked.is_err());
+    }
 }
