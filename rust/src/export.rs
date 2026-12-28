@@ -216,3 +216,158 @@ pub fn cgns_file(mesh: &Mesh) -> Result<Vec<u8>> {
         Node::new("Base", "CGNSBase_t", list(vec![3, 3])).with(vec![zone]),
     ])
 }
+
+/// Experimental zoned Fluent export. A disjoint, complete cell-zone partition is mandatory.
+/// Mixed-material internal faces need wall/shadow handling and are rejected rather than
+/// silently exported as interior. The original single-zone writer is unchanged.
+pub fn fluent_regions(mesh: &Mesh, solid_names: &[&str]) -> Result<String> {
+    let nc = mesh.n_cells();
+    if nc == 0 || mesh.cell_zones.is_empty() {
+        return Err("Fluent zoned export requires a nonempty cell-zone partition".into());
+    }
+    let valid_name = |n: &str| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+    let mut names = std::collections::BTreeSet::new();
+    let mut region = vec![usize::MAX; nc];
+    let mut ids = vec![0usize; nc];
+    let mut ranges = Vec::new();
+    let mut next = 1usize;
+    for (i, (name, cells)) in mesh.cell_zones.iter().enumerate() {
+        if !valid_name(name) || !names.insert(name.as_str()) || cells.is_empty() {
+            return Err(format!("Invalid or empty cell zone {name}"));
+        }
+        let solid = solid_names.contains(&name.as_str());
+        let start = next;
+        for &c in cells {
+            let c = c as usize;
+            if c >= nc || region[c] != usize::MAX {
+                return Err(format!("Overlapping or invalid cell in zone {name}"));
+            }
+            region[c] = i;
+            ids[c] = next;
+            next += 1;
+        }
+        ranges.push((name.as_str(), start, next - 1, solid));
+    }
+    if next != nc + 1 || region.contains(&usize::MAX) {
+        return Err("Cell zones do not cover every cell".into());
+    }
+    for &name in solid_names {
+        if !mesh.cell_zones.contains_key(name) {
+            return Err(format!("Unknown solid zone {name}"));
+        }
+    }
+    for (&o, &n) in mesh.owner.iter().zip(&mesh.neighbour) {
+        if ranges[region[o as usize]].3 != ranges[region[n as usize]].3 {
+            return Err("Fluent fluid-solid wall/shadow export is not implemented; refusing mixed-material interior faces".into());
+        }
+    }
+    let interior = ranges.len() + 2;
+    if !names.insert("interior") {
+        return Err("Reserved zone name interior".into());
+    }
+    let mut kinds = Vec::new();
+    for p in &mesh.patches {
+        if !valid_name(&p.name) || !names.insert(p.name.as_str()) {
+            return Err(format!("Invalid or duplicate Fluent patch name {}", p.name));
+        }
+        let kind = match p.kind.as_str() {
+            "wall" => (3, "wall"),
+            "symmetry" | "symmetryPlane" => (7, "symmetry"),
+            "patch" => {
+                let name = p.name.to_ascii_lowercase();
+                if name.contains("inlet") { (10, "velocity-inlet") }
+                else if name.contains("outlet") { (5, "pressure-outlet") }
+                else { (3, "wall") }
+            }
+            _ => return Err(format!("Unsupported Fluent patch type {} on {}", p.kind, p.name)),
+        };
+        kinds.push(kind);
+    }
+
+    let (np, nf) = (mesh.points.len(), mesh.faces.len());
+    let mut s = format!("(0 \"Written by StokesMesh-Industrial (experimental zones)\")\n(2 3)\n(10 (0 1 {np:x} 0 3))\n(12 (0 1 {nc:x} 0 0))\n(13 (0 1 {nf:x} 0 0))\n(10 (1 1 {np:x} 1 3)(\n");
+    for p in &mesh.points {
+        let _ = writeln!(s, "{:.16e} {:.16e} {:.16e}", p[0], p[1], p[2]);
+    }
+    s.push_str("))\n");
+    let cells = mesh.cells();
+    for (i, ((_, members), (_, start, end, _))) in mesh.cell_zones.iter().zip(&ranges).enumerate() {
+        let _ = writeln!(s, "(12 ({:x} {start:x} {end:x} 1 0)(", i+2);
+        for chunk in members.chunks(40) {
+            for &c in chunk {
+                let kind = match standard(&outward(mesh, &cells[c as usize])) {
+                    Some("tetrahedron") => 2,
+                    Some("hexahedron") => 4,
+                    Some("pyramid") => 5,
+                    Some("prism") => 6,
+                    _ => 7,
+                };
+                let _ = write!(s, "{kind} ");
+            }
+            s.push('\n');
+        }
+        s.push_str("))\n");
+    }
+    let mut section = |zone: usize, from: usize, to: usize, kind: usize| {
+        if from == to { return; }
+        let _ = writeln!(s, "(13 ({zone:x} {:x} {to:x} {kind:x} 5)(", from+1);
+        for i in from..to {
+            let face = &mesh.faces[i];
+            let _ = write!(s, "{:x}", face.len());
+            for p in face.iter().rev() {
+                let _ = write!(s, " {:x}", p+1);
+            }
+            let other = mesh.neighbour.get(i).map_or(0, |&n| ids[n as usize]);
+            let _ = writeln!(s, " {:x} {other:x}", ids[mesh.owner[i] as usize]);
+        }
+        s.push_str("))\n");
+    };
+    section(interior, 0, mesh.n_internal(), 2);
+    for (i, p) in mesh.patches.iter().enumerate() {
+        section(interior+1+i, p.start, p.start+p.size, kinds[i].0);
+    }
+    for (i, (name, _, _, solid)) in ranges.iter().enumerate() {
+        let kind = if *solid { "solid" } else { "fluid" };
+        let _ = writeln!(s, "(45 ({} {kind} {name})())", i+2);
+    }
+    if mesh.n_internal() > 0 {
+        let _ = writeln!(s, "(45 ({interior} interior interior)())");
+    }
+    for (i,p) in mesh.patches.iter().enumerate() {
+        if p.size > 0 {
+            let _ = writeln!(s, "(45 ({} {} {})())", interior+1+i, kinds[i].1,p.name);
+        }
+    }
+    Ok(s)
+}
+
+#[cfg(test)]
+mod zoned_fluent_tests {
+    use super::*;
+    #[test]
+    fn separate_fluid_zones_are_preserved() {
+        let mut mesh = crate::tests::block(2);
+        mesh.cell_zones.insert("odd".into(), vec![1,3,5,7]);
+        mesh.cell_zones.insert("even".into(), vec![0,2,4,6]);
+        let s = fluent_regions(&mesh, &[]).unwrap();
+        assert!(s.contains("(12 (2 1 4 1 0)("));
+        assert!(s.contains("(12 (3 5 8 1 0)("));
+        assert!(s.contains("(45 (2 fluid even)())"));
+        assert!(s.contains("(45 (3 fluid odd)())"));
+        assert!(fluent_regions(&mesh, &["even"]).is_err());
+    }
+    #[test]
+    fn explicit_solid_assignment() {
+        let mut mesh = crate::tests::block(1);
+        mesh.cell_zones.insert("metal".into(), vec![0]);
+        assert!(fluent_regions(&mesh, &["metal"]).unwrap().contains("(45 (2 solid metal)())"));
+    }
+    #[test]
+    fn overlapping_or_incomplete_zones_are_refused() {
+        let mut mesh = crate::tests::block(2);
+        mesh.cell_zones.insert("a".into(), vec![0,1]);
+        assert!(fluent_regions(&mesh, &[]).is_err());
+        mesh.cell_zones.insert("b".into(), vec![1,2,3,4,5,6,7]);
+        assert!(fluent_regions(&mesh, &[]).is_err());
+    }
+}
