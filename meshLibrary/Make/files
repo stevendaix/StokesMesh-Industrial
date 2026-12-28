@@ -211,6 +211,8 @@ $(polyMeshGenAddressing)/polyMeshGenAddressingPointFaces.C
 $(polyMeshGenAddressing)/polyMeshGenAddressingPointPoints.C
 $(polyMeshGenAddressing)/polyMeshGenAddressingParallelAddressing.C
 
+utilities/meshes/meshReport/meshReport.C
+
 $(polyMeshGenChecks)/polyMeshGenChecks.C
 $(polyMeshGenChecks)/polyMeshGenChecksGeometry.C
 $(polyMeshGenChecks)/polyMeshGenChecksTopology.C
@@ -291,6 +293,7 @@ $(meshSurfaceEngine)/meshSurfaceEngine.C
 $(meshSurfaceEngine)/meshSurfaceEngineCalculateBoundaryNodesAndFaces.C
 $(meshSurfaceEngine)/meshSurfaceEngineParallelAddressing.C
 $(meshSurfaceEngine)/meshSurfaceEngineModifier.C
+$(meshSurfaceEngine)/meshSurfaceEngineModifierMoveInWaves.C
 
 $(meshSurfacePartitioner)/meshSurfacePartitioner.C
 $(meshSurfacePartitioner)/meshSurfacePartitionerFunctions.C

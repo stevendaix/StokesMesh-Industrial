@@ -53,6 +53,80 @@ It is not a replacement for `cartesianMesh`, which cuts its hexahedra from a gri
 Take it where cells should stand square on curved walls and the part's shape has to be kept. Not for several bodies: the
 body behind a wall cannot have the same squares.
 
+## Other layers on each wall
+
+`--layers`, `--first` and `--ratio` are for all the `--walls`. `--layers-on walls count first ratio`, as often as you like,
+gives some walls their own; those named there need not be among the `--walls`:
+
+```bash
+stokesmesh fill . --surface surface.stl --with polyhedra --layers-on wing,tail 20 1e-5 1.2 --layers-on ground 4 2e-3 1.2
+```
+
+Where two such walls meet, both have the fewest of the two there. From point to point the number grows by one, and the heights
+go over from one wall's to the other's, until each wall has its own. A wall with 16 layers more than its neighbour has all of
+them from the seventeenth point on. A layer that ends is a wedge beside a whole cell: with very thin layers the faces between
+those two can be slanted, so let the numbers differ by no more than you need.
+
+## Smaller cells where you want them
+
+`--finer place size`, as often as you like, for the wake behind a body or a gap to look into:
+
+```bash
+P="--finer cone:0.6,0,0,4.4,0,0,0.5,0.9 0.16 --finer near:body,0.4 0.16"
+stokesmesh surface-remesh a.stl -o surface.stl --length 0.8 --on body 0.12 $P
+stokesmesh fill . --surface surface.stl --with poly-hexcore --largest 0.8 $P
+```
+
+| Place | |
+|---|---|
+| `box:x0,y0,z0,x1,y1,z1` | between two corners |
+| `ball:x,y,z,r` | round a point |
+| `cylinder:x0,y0,z0,x1,y1,z1,r` | round the line between two points |
+| `cone:x0,y0,z0,x1,y1,z1,r0,r1` | the same with a radius at each end |
+| `near:solid,distance` | up to this far from a solid |
+
+Cells there are no larger than `size`, and grow with the distance from it at `--growth`. The largest cube is made a doubling
+of the smallest size, so cubes come out at that size and not at half of it. Give `surface-remesh` the same places: where they
+reach the surface, its triangles set how small the cells next to it can be. With layers, the layers keep their own heights.
+`fill-bodies` takes the option too, for the surface and all the bodies at once.
+
+## One passage of many
+
+A blade passage, or any other part that repeats, is meshed once, and its two sides become a periodic pair. For that they need
+the same faces, and `--same-sides` gives them those, whether one side is the other turned about an axis or moved along a line:
+
+```bash
+S="--same-sides periodic_1,periodic_2"
+stokesmesh surface-remesh passage.stl -o surface.stl --length 0.003 --on blade 0.001 $S
+stokesmesh fill . --surface surface.stl --with poly-hexcore --walls hub,shroud,blade --layers 5 --first 3e-5 $S
+stokesmesh pair-sides . --patches periodic_1,periodic_2
+```
+
+The second side becomes a copy of the first, and whatever happens to one happens to the other in the same step: every edge
+that is split, every point that moves, and the layers that end on them. Sides may be curved and lean, and need not have the
+same triangles to begin with, but their outlines have to agree. How one lies to the other is found from those. They may not
+touch, so not for a wedge that reaches its axis, and not with `--with hexahedra`. `improve` and `multiply` keep a pair a pair.
+
+`tutorials/rotor37` has such a passage. Its surface has gaps of up to 0.1 mm, which `surface-clean` closes first:
+
+```bash
+stokesmesh surface-clean constant/triSurface/Rotor37_cfmesh.stl -o clean.stl --merge 1.2e-4 --holes 3e-4
+stokesmesh surface-remesh clean.stl -o surface.stl --length 0.0015 --bend 12 --shortest 0.0002 \
+    --on blade_1 0.0005 --on blade_2 0.0005 --on blade_3 0.0005 --on blade_4 0.0005 $S
+stokesmesh fill . --surface surface.stl --with hexcore --walls hub,shroud,blade_1,blade_2,blade_3,blade_4 \
+    --layers 5 --first 3e-5 $S
+```
+
+Both of these pass `checkMesh` as a periodic pair, on four cores of an Intel N95. The surface mesh takes another 26 s:
+
+| Rotor 37 | Cells | Time | Largest angle | Largest skewness |
+|---|---|---|---|---|
+| `--with hexcore` | 1.82 million | 12 s | 65.0 | 3.50 |
+| `--with poly-hexcore` | 0.77 million | 27 s | 79.5 | 3.50 |
+
+Make the triangles smaller than the blade is thick at its edges. With 1.5 mm on the blades, polyhedra kept one or two bad faces
+at the trailing edge.
+
 ## A large box of air or water
 
 For the flow round a body far from any wall, name the box's sides:
@@ -62,7 +136,7 @@ stokesmesh fill . --surface surface.stl --with poly-hexcore --walls body --layer
 ```
 
 The cubes then go right up to the box, instead of ending a few rows before it, and only the space round the body is filled
-with anything else. The box has to be square to the axes, whole (nothing may touch it, not even a ground the body stands on)
+with anything else. The box has to be square to the axes, whole (a body may stand on one of its sides, but not touch an edge of it)
 and have one name at most on each of its six sides. Its own triangles are not used, so they may be as large as you like. The
 cubes are stretched by a few per cent where that makes a whole number of them fit. When the body is too near a side, the box
 is filled the usual way and the output says so.

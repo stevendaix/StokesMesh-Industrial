@@ -163,6 +163,15 @@ void meshSurfaceMapper::mapToSmallestDistance(LongList<parMapperHelper>& parN)
         if( !globalToLocal.found(ph.globalLabel()) ) continue;
         const label bpI = globalToLocal[ph.globalLabel()];
 
+        //- this process has refused to move the point, the other one has not
+        if( !bpToList.found(bpI) )
+        {
+            bpToList.insert(bpI, parN.size());
+            parN.append(ph);
+            surfModifier.moveBoundaryVertexNoUpdate(bpI, ph.coordinates());
+            continue;
+        }
+
         parMapperHelper& phOrig = parN[bpToList[bpI]];
         // Select the candidate with the SMALLEST moving distance --
         // was previously reversed (selected largest), causing wrong
@@ -173,6 +182,27 @@ void meshSurfaceMapper::mapToSmallestDistance(LongList<parMapperHelper>& parN)
             phOrig = ph;
         }
     }
+}
+
+void meshSurfaceMapper::updateGeometryOnAll(const labelLongList& movedPoints)
+{
+    meshSurfaceEngineModifier surfModifier(surfaceEngine_);
+
+    if( !Pstream::parRun() )
+    {
+        surfModifier.updateGeometry(movedPoints);
+        return;
+    }
+
+    surfModifier.syncVerticesAtParallelBoundaries();
+
+    labelLongList points(movedPoints);
+    const Map<label>& globalToLocal =
+        surfaceEngine_.globalToLocalBndPointAddressing();
+    forAllConstIter(Map<label>, globalToLocal, it)
+        points.append(it());
+
+    surfModifier.updateGeometry(points);
 }
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
@@ -416,75 +446,27 @@ void meshSurfaceMapper::mapVerticesOntoSurface(const labelLongList& nodesToMap)
 
     if( !Pstream::parRun() )
     {
-        label nAccepted = 0;
-        label nVolumeRejected = 0;
-        label nTouchingExistingBad = 0;
-
-        scalar minAcceptedPositiveRatio = GREAT;
-
-        // Deterministic serial transaction:
-        // each proposal sees all previously accepted live point motion.
-        forAll(filteredNodes, i)
-        {
-            const label bpI = filteredNodes[i];
-
-            bool touchesExistingBad = false;
-            scalar minPositiveRatio = GREAT;
-
-            const bool preservesVolume =
-                surfaceModifier.candidatePreservesPositiveCellVolumes
-                (
-                    bpI,
-                    projectedPoints[i],
-                    touchesExistingBad,
-                    minPositiveRatio
-                );
-
-            if( touchesExistingBad )
-            {
-                ++nTouchingExistingBad;
-            }
-
-            if( !preservesVolume )
-            {
-                ++nVolumeRejected;
-                rejectedBpI_.append(bpI);
-                continue;
-            }
-
-            surfaceModifier.moveBoundaryVertexNoUpdate
+        // each candidate is checked against the mesh as the moves before it
+        // left it
+        const meshSurfaceEngineModifier::movesMade made =
+            surfaceModifier.moveVerticesKeepingVolumes
             (
-                bpI,
-                projectedPoints[i]
+                filteredNodes,
+                projectedPoints,
+                transactionAccepted
             );
 
-            transactionAccepted[i] = true;
-            ++nAccepted;
-
-            if( minPositiveRatio < GREAT )
-            {
-                minAcceptedPositiveRatio =
-                    Foam::min
-                    (
-                        minAcceptedPositiveRatio,
-                        minPositiveRatio
-                    );
-            }
-        }
+        forAll(filteredNodes, i)
+            if( !transactionAccepted[i] )
+                rejectedBpI_.append(filteredNodes[i]);
 
         Info
             << "[SURFACE_VOLUME_TRANSACTION]"
-            << " input=" << filteredNodes.size()
-            << " accepted=" << nAccepted
-            << " rejectedCreatingNeg=" << nVolumeRejected
-            << " touchingExistingBad=" << nTouchingExistingBad
-            << " minAcceptedPositiveRatio="
-            <<
-            (
-                minAcceptedPositiveRatio < GREAT
-              ? minAcceptedPositiveRatio
-              : scalar(-1)
-            )
+            << " input=" << made.nCandidates
+            << " accepted=" << made.nAccepted
+            << " rejectedCreatingNeg=" << made.nCandidates - made.nAccepted
+            << " touchingExistingBad=" << made.nTouchingBad
+            << " minAcceptedPositiveRatio=" << made.minRatio
             << endl;
     }
     else
@@ -716,7 +698,7 @@ void meshSurfaceMapper::mapVerticesOntoSurface(const labelLongList& nodesToMap)
     }
 
     //- re-calculate face normals, point normals, etc.
-    surfaceModifier.updateGeometry(nodesToMap);
+    updateGeometryOnAll(nodesToMap);
 }
 
 void meshSurfaceMapper::mapVerticesOntoSurfacePatches()
@@ -1272,79 +1254,35 @@ void meshSurfaceMapper::mapVerticesOntoSurfacePatches
 
     if( !Pstream::parRun() )
     {
-        label nCandidates = 0;
-        label nAccepted = 0;
-        label nRejectedVolumeGate = 0;
-        label nTouchingExistingBad = 0;
-
-        scalar minAcceptedPositiveRatio = GREAT;
-
-        // Deterministic serial transaction. Each candidate is evaluated
-        // against the live mesh including all earlier accepted moves.
+        // Each candidate is checked against the mesh as the moves before it
+        // left it
+        labelLongList vertices;
         forAll(nodesToMap, nI)
-        {
-            if( !patchProjectionCandidate[nI] )
-                continue;
+            if( patchProjectionCandidate[nI] )
+                vertices.append(nodesToMap[nI]);
 
-            ++nCandidates;
+        pointField candidates(vertices.size());
+        label nPlaced(0);
+        forAll(nodesToMap, nI)
+            if( patchProjectionCandidate[nI] )
+                candidates[nPlaced++] = patchProjectedPoints[nI];
 
-            const label bpI = nodesToMap[nI];
-
-            bool touchesExistingBad = false;
-            scalar minPositiveRatio = GREAT;
-
-            const bool preservesVolume =
-                surfaceModifier.candidatePreservesPositiveCellVolumes
-                (
-                    bpI,
-                    patchProjectedPoints[nI],
-                    touchesExistingBad,
-                    minPositiveRatio
-                );
-
-            if( touchesExistingBad )
-            {
-                ++nTouchingExistingBad;
-            }
-
-            if( !preservesVolume )
-            {
-                ++nRejectedVolumeGate;
-                continue;
-            }
-
-            surfaceModifier.moveBoundaryVertexNoUpdate
+        boolList accepted;
+        const meshSurfaceEngineModifier::movesMade made =
+            surfaceModifier.moveVerticesKeepingVolumes
             (
-                bpI,
-                patchProjectedPoints[nI]
+                vertices,
+                candidates,
+                accepted
             );
-
-            ++nAccepted;
-
-            if( minPositiveRatio < GREAT )
-            {
-                minAcceptedPositiveRatio =
-                    Foam::min
-                    (
-                        minAcceptedPositiveRatio,
-                        minPositiveRatio
-                    );
-            }
-        }
 
         Info
             << "[PATCH_SURFACE_VOLUME_TRANSACTION]"
-            << " candidates=" << nCandidates
-            << " accepted=" << nAccepted
-            << " rejectedVolumeGate=" << nRejectedVolumeGate
-            << " touchingExistingBad=" << nTouchingExistingBad
-            << " minAcceptedPositiveRatio="
-            <<
-            (
-                minAcceptedPositiveRatio < GREAT
-              ? minAcceptedPositiveRatio
-              : scalar(-1)
-            )
+            << " candidates=" << made.nCandidates
+            << " accepted=" << made.nAccepted
+            << " rejectedVolumeGate=" << made.nCandidates - made.nAccepted
+            << " touchingExistingBad=" << made.nTouchingBad
+            << " minAcceptedPositiveRatio=" << made.minRatio
             << endl;
     }
 
@@ -1353,7 +1291,7 @@ void meshSurfaceMapper::mapVerticesOntoSurfacePatches
     mapToSmallestDistance(parallelBndNodes);
 
     //- update face normals, point normals, etc.
-    surfaceModifier.updateGeometry(nodesToMap);
+    updateGeometryOnAll(nodesToMap);
 
     //- map edge nodes
     mapEdgeNodes(selectedEdges);
@@ -1606,14 +1544,15 @@ label meshSurfaceMapper::approachSurface(const scalar tolerance)
         }
     }
 
-    modifier.updateGeometry(moved);
+    updateGeometryOnAll(moved);
 
-    return nAway;
+    return returnReduce(nAway, sumOp<label>());
 }
 
 void meshSurfaceMapper::repairRejectedPoints()
 {
-    if( rejectedBpI_.empty() ) return;
+    //- the repair needs all processes, also those without such points
+    if( returnReduce(rejectedBpI_.size(), sumOp<label>()) == 0 ) return;
 
     Info << "repairRejectedPoints: repairing "
          << rejectedBpI_.size() << " rejected points" << endl;
@@ -1727,7 +1666,7 @@ void meshSurfaceMapper::repairRejectedPoints()
 
     label nEdgeAccepted = 0;
 
-    if( edgeRepairPoints.size() != 0 )
+    if( returnReduce(edgeRepairPoints.size(), sumOp<label>()) != 0 )
     {
         boolList edgeMappingAccepted;
 
@@ -1912,7 +1851,7 @@ void meshSurfaceMapper::repairRejectedPoints()
         repairList.append(it.key());
     }
 
-    sMod.updateGeometry(repairList);
+    updateGeometryOnAll(repairList);
 
     Info
         << "[REPAIR_REJECTED_TRANSACTION]"
@@ -1968,6 +1907,31 @@ void meshSurfaceMapper::smoothSinglePatchPoints(const label nIterations)
 
     scalar minAcceptedPositiveRatio = GREAT;
 
+    // Only points inside one patch are smoothed: not the corners, the points
+    // on edges, those between walls with and without layers
+    labelLongList vertices;
+    forAll(bPoints, bpI)
+    {
+        if( cornerPts.found(bpI) ) continue;
+        if( edgePts.found(bpI)   ) continue;
+        if( !protectedPoints_.empty() &&
+             protectedPoints_.found(bpI) ) continue;
+        if( pPatches.sizeOfRow(bpI) != 1 ) continue;
+
+        vertices.append(bpI);
+    }
+
+    // Everything read below for a point lies in its own cells, so the points
+    // can go in waves
+    labelList inWaves, startOfWave;
+    sMod.orderInWaves(vertices, inWaves, startOfWave);
+
+    // built here, as the threads below must not
+    surfaceEngine_.pointFaces();
+    surfaceEngine_.boundaryFaces();
+    surfaceEngine_.faceOwners();
+    surfaceEngine_.mesh().owner();
+
     for(label iter = 0; iter < nIterations; ++iter)
     {
         nMoved = 0;
@@ -1976,15 +1940,20 @@ void meshSurfaceMapper::smoothSinglePatchPoints(const label nIterations)
         nRejectedVolumeGate = 0;
         nTouchingExistingBad = 0;
         minAcceptedPositiveRatio = GREAT;
-        forAll(bPoints, bpI)
+
+        # ifdef USE_OMP
+        # pragma omp parallel if( vertices.size() > 1000 ) \
+            reduction(+ : nMoved, nRejected, nRejectedFaceGate) \
+            reduction(+ : nRejectedVolumeGate, nTouchingExistingBad) \
+            reduction(min : minAcceptedPositiveRatio)
+        # endif
+        for(label waveI=0; waveI<startOfWave.size()-1; ++waveI)
+        # ifdef USE_OMP
+        # pragma omp for schedule(static)
+        # endif
+        for(label k=startOfWave[waveI]; k<startOfWave[waveI+1]; ++k)
         {
-            // Lock: corners, edge points, BL/no-BL, non-manifold
-            if( cornerPts.found(bpI) ) continue;
-            if( edgePts.found(bpI)   ) continue;
-            if( !protectedPoints_.empty() &&
-                 protectedPoints_.found(bpI) ) continue;
-            // Only smooth single-patch points
-            if( pPatches.sizeOfRow(bpI) != 1 ) continue;
+            const label bpI = vertices[inWaves[k]];
             const label myPatch = pPatches(bpI, 0);
 
             // Laplacian: average of same-patch neighbors
@@ -2094,7 +2063,7 @@ void meshSurfaceMapper::smoothSinglePatchPoints(const label nIterations)
                 ++nMoved;
             }
         }
-        sMod.updateGeometry(allBndPts);
+        updateGeometryOnAll(allBndPts);
         Info
             << "[SINGLE_PATCH_SMOOTH_TRANSACTION]"
             << " iter=" << iter
@@ -2112,7 +2081,7 @@ void meshSurfaceMapper::smoothSinglePatchPoints(const label nIterations)
             )
             << endl;
 
-        if( nMoved == 0 ) break;
+        if( returnReduce(nMoved, sumOp<label>()) == 0 ) break;
     }
 }
 

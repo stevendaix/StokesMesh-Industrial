@@ -143,7 +143,7 @@ through the body between `empty` sides. Several bodies between the same two plan
 stokesmesh blocks . --surface constant/part.stl --size 0.002 --first 0.0001 --ratio 1.2 --walls walls,plate
 ```
 
-All hexahedra, straight from the surface and without a `meshDict`. Three kinds of body are taken:
+All hexahedra, straight from the surface and without a `meshDict`. Four kinds of body are taken:
 
 - **every face square to three directions**, turned or not: ducts, enclosures, heat sinks. The shape is met exactly. A block
   inside becomes a zone of regular cells with `--zones filter=constant/filter.stl`, as many as wanted;
@@ -151,7 +151,12 @@ All hexahedra, straight from the surface and without a `meshDict`. Three kinds o
   ring; or a ring between two outlines, whose hole may be off the middle;
 - **outlines one inside another along an axis**: stepped shafts, orifice plates, flanges, a pipe or duct that opens into a
   wider one. The smallest is round or has four corners. A stack of round plates is one such body, with each plate a zone;
-  the plates then have the same faces where they touch.
+  the plates then have the same faces where they touch;
+- **round pipes that meet**: a straight round pipe with one or more round branches, such as a tee, a lateral, a cross or a
+  header. Each has a square core, and one ring of cells with the layers goes from the pipe on into its branches. A branch
+  may be as wide as the pipe and lean by up to 45 degrees. Refused are axes that do not meet, branches that are not at
+  right angles round the pipe, one too near an end or another, and two opposite ones wider than 0.86 of the pipe or of
+  very different widths. A blend where they meet is refused too: the swept and free types take all of these.
 
 `--first` is the height of the first cell at the walls and `--ratio` how the next ones grow, up to `--size`. `--along` is the
 longest cell along a carried body. Anything else is refused with the reason, and the swept or free types take it.
@@ -180,6 +185,20 @@ A scanned or cast surface has places as sharp as a corner that are none, and cel
 a flat face took the worst non-orthogonality of a tetrahedral mesh from 42 to 86 degrees. Edges between two patches always
 stay.
 
+## Lines of your own
+
+```bash
+surfaceFeatureEdges part.stl part.fms -angle 30 -lines weld.txt
+```
+
+Cells end on sharp edges and on borders between patches. For a weld, a trip wire or the edge of a coating on a smooth surface,
+draw the line: a point `x y z` in every row, an empty row between two lines, notes after a `#`. The triangles are cut along it
+and the new edges are marked, so `cartesianMesh`, `tetMesh` and `pMesh` put points all along it. The patch stays one patch.
+
+- A line has to divide the patch: from edge to edge, or closed, with its first point again at the end. The output names every
+  end that stops in the middle, where cells do not follow.
+- Points may lie a little off the surface, up to a hundredth of the part's size. Round a pipe, draw eight points or more.
+
 ## Tiny details
 
 ```bash
@@ -187,6 +206,11 @@ stokesmesh surface-pinch part.stl -o part.stl --size 0.0002
 ```
 
 Closes up edges, steps and slivers smaller than the size and leaves the rest where it is; nothing moves further than the size.
+A move after which the surface would pass through itself or wrinkle is not made, so a few small edges can stay; it says how many.
+
+Before `fill`, use it twice: on the part, and on what `surface-remesh` made of it, with a quarter of its `--length`. On a made-up
+heat exchanger block with steps of 0.008 to 0.12 mm and a `--length` of 0.4 mm, 17 to 22 inside-out faces became none, and
+`fill` took 22 to 50 s instead of 4 to 7 minutes.
 Gaps between separate pieces are for `surface-wrap`.
 
 ## Cells along a tilted face
@@ -233,3 +257,40 @@ cfMesh-OpenFOAM13 did.
 The log ends with the part of the surface's volume that the mesh fills, and warns below 90 % or above 110 %. A passage
 narrower than a cell can cut a part in two, and only the larger piece is kept. `cellsAcrossGaps 2;` or
 `keepCellsIntersectingBoundary 1;` prevent that.
+
+Below 99 % it also says at how many points of the surface the mesh stops short by more than a cell, and where the
+furthest is. The tip of a narrow wedge is the usual place. `keepCellsIntersectingBoundary yes;` fills it: the test
+wedge goes from 97.5 % to 100.0 %, with the same good cells. In a lattice with passages one cell wide it brings the
+volume from 91.9 % to 99.6 %, but with more skewed faces; there `cellsAcrossGaps 5;` followed by `stokesmesh improve`
+passes `checkMesh`. Only `cartesianMesh` knows this setting.
+
+## Making a good mesh better
+
+```bash
+stokesmesh improve <case> --whole                 # angles, skewness, bent faces and jumps in size, all of them
+stokesmesh improve <case> --small 0.2 --whole     # tiny edges and cells taken out first
+```
+
+`improve` alone stops as soon as every face is within the limits. With `--whole` it goes on and moves every point to where
+the four measures together are lowest, and prints the mean, the 99th percentile and the worst before and after. Worst
+values do not rise, layers and walls stay as they are, and the volume is the same. `--weights` says how much the angle,
+skewness, bent faces and jumps in size count, in that order. Cubes that jump in size have a small mean angle already, and
+smoothing the jumps raises it by a degree or so; `--weights 1,1,1,0.3` keeps it low there. `--walls-too` lets layers change and points slide along walls.
+
+It does most for polyhedra: without layers the mean angle went from 12.0 to 7.6 degrees and the bent faces to less than
+half in 9 seconds, for 5,600 cells on four cores. On tetrahedra it is a tenth. A laminar flow through a pipe and an elbow
+took as many iterations as before, or one or two fewer.
+
+`--small` is for transient runs, where the smallest cell sets the time step. An edge goes when it is shorter than that share
+of those next to it, and a cell when it is narrower than that share of its neighbours, as long as no face gets worse than the
+limits for it. It is not for meshes with named sets of cells.
+
+## Faces `checkMesh` will complain about
+
+The log counts the faces the wrong way round and those with a skewness above 4, and says where the worst is and which
+wall it is next to. In this order:
+
+1. `stokesmesh improve <case>` settles most of them.
+2. Look at the layers. Where layers end in the middle of a smooth wall, because the next patch has none, give both the
+   same, or ask for fewer. The ship hull tutorial had such a strip.
+3. Smaller cells at that place, in `objectRefinements`.

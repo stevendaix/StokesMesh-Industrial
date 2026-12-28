@@ -5,6 +5,7 @@
 """
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import run_parts
-from make_parts import ball, box, inside_out, rotate, write
+from make_parts import ball, box, inside_out, pipe, rotate, write
 from stacks import cells, patch_width, read, stacks
 
 TESTS = {}
@@ -509,6 +510,43 @@ def blocks_in_a_row(b):
 
 
 @feature
+def blocks_in_pipes_that_meet(b):
+    """Tees with a branch of a quarter of the width up to the same, one that leans, a cross and a header: hexahedra only,
+    layers of the height asked for on the wall, and the volume of the exact shape."""
+    layers = ("--first", 0.01, "--ratio", 1.2, "--walls", "wall")
+
+    def exact(length, *branches):
+        """Of a pipe 0.5 in radius, less what of each branch lies within it: (radius, length from the axis, lean)."""
+        total = np.pi * 0.25 * length
+        for r, high, lean in branches:
+            t = (np.arange(4000) + 0.5) / 4000 * np.pi - np.pi / 2
+            inside = np.sum(2 * (r * np.cos(t)) ** 2 * np.sqrt(0.25 - (r * np.sin(t)) ** 2)) * np.pi / 4000
+            total += np.pi * r * r * high - inside / np.cos(np.radians(lean))
+        return total
+
+    for part, volume in (
+        ("tee", exact(4, (0.3, 1.5, 0))),
+        ("tee_even", exact(4, (0.5, 1.8, 0))),
+        ("tee_small", exact(4, (0.12, 1.2, 0))),
+        ("tee_leaning", exact(4, (0.35, 1.8, 30))),
+        ("crossing", exact(4, (0.35, 1.5, 0), (0.35, 1.2, 0))),
+        ("header", exact(7.5, *[(0.35, 1.5, 0)] * 3)),
+    ):
+        case, _, volumes, worst = blocks(b, f"meet_{part}", part, 0.08, *layers)
+        close(volumes.sum(), volume, 9e-3)
+        assert worst[0] < 73 and worst[1] < 3.8, worst
+        assert set(read(case)[4]) == {"wall", "low", "high", "branch"}
+        close(np.median([h[0] for h in stacks(case, "wall")]), 0.01, 0.05)
+    for part, why in (("tee_beside", "do not meet"), ("tee_at_the_end", "too near an end")):
+        done = subprocess.run(
+            ["stokesmesh", "blocks", b.work / "no", "--surface", b.parts / f"{part}.stl", "--size", "0.1"],
+            capture_output=True,
+            text=True,
+        )
+        assert done.returncode and why in done.stderr, done.stderr
+
+
+@feature
 def cells_through_a_stack_of_plates(b):
     """Three round plates of different width in one mesh, each a zone but the last: the same faces on both sides of each
     contact, and each plate's own volume."""
@@ -748,7 +786,7 @@ def tiny_steps_pinched_out(b):
     """A step of 0.004 on a part in cells of 0.1."""
     surface = b.work / "pinched.stl"
     said = run_tool("surface-pinch", b.parts / "sliver.stl", "-o", surface, "--size", 0.02)
-    assert said.startswith("2 short edges") or ", 0 left" in said, said
+    assert "Under the size still: 0 edges, 0 narrow" in said, said
     check = json.loads(run_tool("surface-check", surface))
     assert check["closed"] and check["crossings"] == 0 and check["turned_edges"] == 0, check
     close(check["volume"], b.facts["sliver"]["volume"], 0.004)
@@ -795,6 +833,57 @@ def lost_edges_are_told(b):
     assert ", 0 missed" in run_tool("fit-check", good, "--surface", part, "--stop")
     done = subprocess.run(["stokesmesh", "fit-check", lost, "--surface", part, "--stop"], capture_output=True, text=True)
     assert done.returncode != 0 and "sharp edges" in done.stderr, done.stdout
+
+
+def far_from(points, line):
+    """How far each point is from a line with corners, and how far along it the nearest place is."""
+    best, along, before = np.full(len(points), np.inf), np.zeros(len(points)), 0.0
+    for a, c in zip(line, line[1:]):
+        d = c - a
+        t = np.clip((points - a) @ d / (d @ d), 0, 1)
+        off = np.linalg.norm(points - a - t[:, None] * d, axis=1)
+        nearer = off < best
+        best[nearer], along[nearer] = off[nearer], before + t[nearer] * np.linalg.norm(d)
+        before += np.linalg.norm(d)
+    return best, along, before
+
+
+@feature
+def drawn_lines_are_followed(b):
+    """A bent line across the flat top of a block, and one drawn askew round a pipe: cells end all along both."""
+    write(b.parts / "plank.stl", box((0, 0, 0), (2, 1, 0.5))[0])
+    write(b.parts / "round.stl", pipe(0.5, 3.0))
+    b.facts |= {"plank": {"volume": 1.0, "corners": []}, "round": b.facts["pipe"]}
+    turn = np.linspace(0, 2 * np.pi, 49)
+    lines = {
+        "plank": np.array([(0, 0.3, 0.5), (0.9, 0.62, 0.5), (2, 0.4, 0.5)]),
+        "round": np.array([0.5 * np.cos(turn), 0.5 * np.sin(turn), 1.5 + 0.3 * np.cos(turn)]).T,
+    }
+    for name, wall in (("plank", "high_z"), ("round", "wall")):
+        line, file = lines[name], (b.work / f"{name}.txt").resolve()
+        file.write_text("# x y z\n" + "\n".join(" ".join(f"{x:.9g}" for x in p) for p in line) + "\n")
+        for program in ("cartesianMesh", "tetMesh"):
+            mesh = [b.mesh(f"drawn_{name}_{i}", program, name, "maxCellSize 0.1;", marked=m) for i, m in enumerate((True, ["-lines", str(file)]))]
+            found = []
+            for r in mesh:
+                assert r["ok"], r["faults"]
+                points, faces, _, _, patches = read(r["case"])
+                assert set(patches) == set(read(mesh[0]["case"])[4]), patches.keys()
+                own = np.unique(np.concatenate([faces[i] for i in patches[wall]]))
+                off, along, length = far_from(np.asarray(points)[own], line)
+                there = np.sort(along[off < 0.003])
+                found.append(np.diff(np.concatenate([[0], there, [length]])).max() / 0.1)
+            print(f"    {program} {name}: longest way along the line without a point, in cells: {found[0]:.1f} -> {found[1]:.1f}")
+            assert found[1] < 1.6 and found[0] > 3, found
+    # One that divides nothing is told, and one that is not on the part is refused
+    said = {}
+    for name, rows in {"short": "0.5 0.5 0.5\n1 0.5 0.5\n", "off": "0.5,0.5,0.9\n1,0.5,0.9\n", "word": "0.5 0.5\n"}.items():
+        (b.work / f"{name}.txt").write_text(rows)
+        words = [str(b.parts / "plank.stl"), str(b.work / "no.fms"), "-lines", str(b.work / f"{name}.txt")]
+        said[name] = subprocess.run(["surfaceFeatureEdges", *words], capture_output=True, text=True)
+    assert said["short"].returncode == 0 and said["short"].stdout.count("A line ends at") == 2, said["short"].stdout
+    assert said["off"].returncode != 0 and "away from the surface" in said["off"].stderr, said["off"].stderr
+    assert said["word"].returncode != 0 and "row 1: not three numbers" in said["word"].stderr, said["word"].stderr
 
 
 @feature
@@ -870,11 +959,82 @@ def surface_made_even(b):
     assert r["corners_missed"] == 0 and abs(r["volume_error_pct"]) < 0.01
 
 
+def said(case):
+    """What the mesher's log says about the finished mesh."""
+    return (case / "log.mesh").read_text(errors="replace").split("The mesh fills")[-1]
+
+
+@feature
+def log_says_what_helps(b):
+    """A tip the mesh does not reach is named, and the setting the log gives reaches it."""
+    size = "maxCellSize 0.06;"
+    short = b.mesh("tip_short", "cartesianMesh", "wedge", size)
+    log = said(short["case"])
+    assert short["volume_error_pct"] < -2 and "stops short of 2 points" in log, log[:500]
+    where = np.array(re.search(r"furthest is at \(([^)]*)\)", log)[1].split(), float)
+    corners = np.array(b.facts["wedge"]["corners"], float)
+    assert np.linalg.norm(corners - where, axis=1).min() < 1e-6, where
+    assert "keepCellsIntersectingBoundary" in log
+
+    full = b.mesh("tip_full", "cartesianMesh", "wedge", size + " keepCellsIntersectingBoundary yes;")
+    assert abs(full["volume_error_pct"]) < 0.05 and "What helps" not in said(full["case"])
+
+    rough = b.mesh("rough_said", "cartesianMesh", "gyroid", "maxCellSize 0.03;", marked=True, ok=False)
+    assert ("Faces checkMesh will complain about" in said(rough["case"])) == (not rough["ok"])
+
+
+@feature
+def ship_hull(b):
+    """The tutorial passes checkMesh, and uses no value that was never set: that stopped one run in four."""
+    case = b.work / "ship"
+    shutil.rmtree(case, ignore_errors=True)
+    here = Path(__file__).resolve().parent
+    shutil.copytree(here.parent / "tutorials/cartesianMesh/ship5415Octree", case)
+    unset = b.work / "unset_memory.so"
+    subprocess.run(["g++", "-O1", "-shared", "-fPIC", "-o", unset, here / "unset_memory.C"], check=True)
+    # At 75 degrees fewer edges are marked, and layers of no height arise at the ends
+    for angle, good in ((75, False), (45, True)):
+        shutil.rmtree(case / "constant/polyMesh", ignore_errors=True)
+        subprocess.run(
+            ["surfaceFeatureEdges", "5415Joined2.stl", "5415Joined3.ftr", "-angle", str(angle)], cwd=case, check=True, capture_output=True
+        )
+        with open(case / "log.mesh", "w") as out:
+            code = subprocess.run(
+                ["cartesianMesh"], cwd=case, stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "LD_PRELOAD": str(unset.resolve())}
+            ).returncode
+        assert code == 0, f"{angle} degrees: exit {code}"
+    r = run_parts.check(case)
+    assert r["ok"] or not good, r["faults"]
+
+
 @feature
 def mesh_improved(b):
     """Two faces of this lattice are too skewed; moving a few points settles them."""
     r = b.mesh("rough", "cartesianMesh", "gyroid", "maxCellSize 0.03;", marked=True, ok=False)
     tool(b, "smooth", r["case"], "improve")
+
+
+@feature
+def whole_mesh_improved(b):
+    """Every mean and 99th percentile falls or stays, no worst value rises, and the walls and their layers do not move."""
+    layers = ("--walls", "wall", "--layers", 4, "--first", 0.01)
+    for part, way in (("pipe", "polyhedra"), ("pipe", "poly-hexcore"), ("elbow", "tetrahedra")):
+        case = filled(b, f"whole_{part}_{way}", part, 0.08, "--with", way, *layers)["case"]
+        volume, stood = cells(case)[1].sum(), stacks(case, "wall")
+        said = run_tool("improve", case, "--small", 0.2, "--whole")
+        rows = re.findall(r"^([a-z-][a-z -]*?) +([0-9.]+) -> ([0-9.]+) +([0-9.]+) -> ([0-9.]+) +([0-9.]+) -> ([0-9.]+)", said, re.M)
+        assert len(rows) == 4, said
+        for name, *numbers in rows:
+            was, now = [float(x) for x in numbers[::2]], [float(x) for x in numbers[1::2]]
+            assert all(y <= 1.002 * x + 0.001 for x, y in zip(was, now)), (part, way, name, was, now)
+        angle = [float(x) for x in rows[0][1:3]]
+        print(f"    {part}, {way}: mean angle {angle[0]:.1f} to {angle[1]:.1f} degrees")
+        assert rows[0][0] == "non-orthogonality" and angle[1] < 0.96 * angle[0]
+        r = run_parts.check(case)
+        assert r["ok"], r["faults"]
+        close(cells(case)[1].sum(), volume, 1e-6)
+        now = stacks(case, "wall")
+        assert len(now) == len(stood) and all(np.allclose(x, y, rtol=1e-6) for x, y in zip(now, stood))
 
 
 def filled(b, name, part, length, *words, ok=True):
@@ -889,6 +1049,34 @@ def filled(b, name, part, length, *words, ok=True):
     r["surface"] = json.loads(run_tool("surface-check", case / "s.stl"))
     r["case"] = case
     return r
+
+
+@feature
+def one_passage_of_many(b):
+    """A twisted blade passage with a gap over the blade: its sides get the same faces, and OpenFOAM takes them as a pair.
+    Then the same mesh changed in place, and a pipe that repeats along itself."""
+    layers = ("--layers", 4, "--first", 0.01)
+
+    def paired(name, part, length, sides, walls, way, turned):
+        case = b.work / name
+        shutil.rmtree(case, ignore_errors=True)
+        run_parts.prepare(case)
+        run_tool("surface-remesh", b.parts / f"{part}.stl", "--length", length, "-o", case / "s.stl", "--same-sides", sides)
+        run_tool("fill", case, "--surface", case / "s.stl", "--with", way, "--walls", walls, *layers, "--same-sides", sides)
+        said = run_tool("pair-sides", case, "--patches", sides)
+        assert turned in said and "within 0.00 %" in said, said
+        r = run_parts.check(case)
+        assert r["ok"], (name, r["faults"])
+        close(cells(case)[1].sum(), b.facts[part]["volume"], 0.02)
+        print(f"    {part}, {way}: {r['cells']} cells, {said.split(';')[0]}")
+        return case
+
+    for way in ("tetrahedra", "hexcore", "polyhedra", "poly-hexcore"):
+        case = paired(f"passage_{way}", "passage", 0.1, "side_a,side_b", "hub,shroud,blade", way, "turned 40.0000 degrees")
+    run_tool("improve", case, "--small", 0.1, "--join")
+    r = run_parts.check(case)
+    assert r["ok"], r["faults"]
+    paired("pipe_repeats", "pipe", 0.12, "inlet,outlet", "wall", "polyhedra", "moved")
 
 
 @feature
@@ -917,6 +1105,45 @@ def filled_over_layers(b):
         r = filled(b, f"fill_layers_{way}", "pipe", 0.06, "--with", way, *words)
         h = np.median(np.array([h[:5] for h in stacks(r["case"], "wall") if len(h) >= 5]), axis=0)
         close(h, 0.004 * 1.2 ** np.arange(5), 0.04)
+
+
+@feature
+def filled_with_other_layers_on_each_wall(b):
+    """Every wall has the number and the heights asked for on it, and they step down one at a time where walls meet."""
+    asked = {"low_x": (8, 0.002, 1.3), "low_y": (3, 0.01, 1.2), "high_y": (5, 0.004, 1.25), "low_z": (5, 0.004, 1.25)}
+    low, high = np.zeros(3), np.array([1.5, 1.0, 1.0])
+    solid = box(low, high)[0]
+    write(b.parts / "four_walls.stl", solid)
+    words = ["--walls", "low_x,low_y,high_y,low_z", "--layers", 5, "--first", 0.004, "--ratio", 1.25]
+    words += [w for name in ("low_x", "low_y") for w in ("--layers-on", name, *asked[name])]
+    for way in ("tetrahedra", "hexcore", "polyhedra", "poly-hexcore"):
+        r = filled(b, f"layers_on_{way}", "four_walls", 0.06, "--with", way, *words)
+        close(r["volume"], 1.5, 1e-6)
+        for name, (n, first, ratio) in asked.items():
+            found = stacks(r["case"], name, square=True)
+            # Well inside the wall; near the others there are fewer
+            own = [h for h in found if len(h) >= n]
+            assert r["non_ortho"] < 70 and len(own) > 0.25 * len(found), (way, name, np.bincount([len(h) for h in found]))
+            close(np.median([h[:n] for h in own], axis=0), first * ratio ** np.arange(n), 0.02)
+
+    # Two bodies with their own on either side of the wall between them
+    case = b.work / "layers_on_bodies"
+    shutil.rmtree(case, ignore_errors=True)
+    run_parts.prepare(case)
+    (case / "constant/geometry").mkdir(parents=True, exist_ok=True)
+    for name, part in (("core", "core"), ("hole", "drilled")):
+        shutil.copy(b.parts / f"{part}.stl", case / f"constant/geometry/body_{name}.stl")
+    on = ("--layers-on", "core_to_hole", 6, 0.004, 1.2, "--layers-on", "hole/hole_to_core", 3, 0.02, 1.1)
+    said = run_tool("fill-bodies", case, "--regions", "core,hole", "--length", 0.1, "--with", "tetrahedra", *on)
+    assert " match\n" in said and "do not match" not in said and run_parts.check(case)["ok"], said
+    for name, n, first in (("core", 6, 0.004), ("hole", 3, 0.02)):
+        wall = "core_to_hole" if name == "core" else "hole_to_core"
+        alone = b.work / f"layers_on_{name}"
+        shutil.rmtree(alone, ignore_errors=True)
+        shutil.copytree(case / "constant" / name / "polyMesh", alone / "constant/polyMesh")
+        found = [h for h in stacks(alone, wall, square=True) if len(h) >= n]
+        assert len(found) > 100, (name, len(found))
+        close(np.median([h[0] for h in found]), first, 0.02)
 
 
 @feature
@@ -970,6 +1197,99 @@ def filled_up_to_a_square_box(b):
     run_tool("surface-remesh", b.parts / "ball_near.stl", "--length", 0.8, *words[:3], "-o", case / "s.stl")
     said = run_tool("fill", case, "--surface", case / "s.stl", "--with", "hexcore", "--square", named, "--largest", 0.8)
     assert "too near" in said and run_parts.check(case)["ok"], said
+
+
+@feature
+def filled_round_a_body_on_the_ground(b):
+    """A block and a tower standing on the bottom of a square box. Cubes go up to all six sides, and what is left of the
+    ground between them and the body has no more and no less than its area."""
+    low, high = np.array([-4.0, -5.0, 0.0]), np.array([6.0, 5.0, 5.0])
+    top = {"block": 1.0, "tower": 3.0}
+    whole = [(-4.0, -5.0, 0.0), (6.0, -5.0, 0.0), (6.0, 5.0, 0.0), (-4.0, 5.0, 0.0)]
+    foot = [(-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)]
+    ground = []
+    for k in range(4):
+        a, c, d, e = whole[k], whole[(k + 1) % 4], foot[(k + 1) % 4], foot[k]
+        ground += [(a, d, c), (a, e, d)]
+    for name, height in top.items():
+        sides = dict(box(low, high)[0]) | {"low_z": ground}
+        body = dict(box((-0.5, -0.5, 0.0), (0.5, 0.5, height))[0])
+        body.pop("low_z")
+        write(b.parts / f"{name}.stl", sides | {"body": [tuple(reversed(t)) for f in body.values() for t in f]})
+        for way in ("hexcore", "poly-hexcore"):
+            for layers in ((), ("--walls", "body", "--layers", 5, "--first", 0.004)):
+                case = b.work / f"fill_standing_{name}_{way}"
+                shutil.rmtree(case, ignore_errors=True)
+                run_parts.prepare(case)
+                run_tool("surface-remesh", b.parts / f"{name}.stl", "--length", 0.8, "--on", "body", 0.12, "-o", case / "s.stl")
+                words = ("--with", way, "--largest", 0.8, "--square", ",".join(sides), *layers)
+                said = run_tool("fill", case, "--surface", case / "s.stl", *words)
+                assert "too near" not in said and "again" not in said, said
+                r = run_parts.check(case)
+                assert r["ok"] and r["non_ortho"] < 70, (name, way, r)
+                close(r["volume"], 500.0 - height, 1e-6)
+                points, faces, _, _, patches = read(case)
+                own = [np.asarray(points)[faces[i]] for i in patches["low_z"]]
+                assert max(abs(p[:, 2]).max() for p in own) < 1e-9
+                area = sum(np.cross(p - p[0], np.roll(p, -1, 0) - p[0]).sum(0)[2] / 2 for p in own)
+                close(-area, 99.0, 1e-6)
+
+
+@feature
+def filled_finer_in_places(b):
+    """Smaller cells in a wake, a box, a cylinder, a ball and near a body, in every kind of fill."""
+    low, high = (-4.0, -3.0, -3.0), (8.0, 3.2, 3.0)
+    sides = box(low, high)[0]
+    write(b.parts / "ball_in_box.stl", sides | {"body": inside_out(ball(np.zeros(3), 0.5, 24))})
+    size = 0.16
+    places = {
+        "cone:0.6,0,0,4.4,0,0,0.5,0.9": lambda p: (
+            (p[:, 0] > 0.6) & (p[:, 0] < 4.4) & (np.hypot(p[:, 1], p[:, 2]) < 0.5 + 0.4 * (p[:, 0] - 0.6) / 3.8)
+        ),
+        "box:-3,-2,-2,-2,-1,-1": lambda p: np.all((p > (-3, -2, -2)) & (p < (-2, -1, -1)), axis=1),
+        "cylinder:-3,1.5,-1,-3,1.5,1,0.5": lambda p: (abs(p[:, 2]) < 1) & (np.hypot(p[:, 0] + 3, p[:, 1] - 1.5) < 0.5),
+        "ball:6,1.5,1.2,0.7": lambda p: np.linalg.norm(p - (6, 1.5, 1.2), axis=1) < 0.7,
+        "near:body,0.4": lambda p: np.linalg.norm(p, axis=1) < 0.9,
+    }
+    finer = [w for place in places for w in ("--finer", place, size)]
+    case = b.work / "finer"
+    shutil.rmtree(case, ignore_errors=True)
+    run_parts.prepare(case)
+    run_tool("surface-remesh", b.parts / "ball_in_box.stl", "--length", 0.8, "--on", "body", 0.12, *finer, "-o", case / "s.stl")
+    # The volume of a cell whose edges are as long as one; of a polyhedron round a point of such tetrahedra
+    for way, of_one in (("tetrahedra", 0.118), ("hexcore", 1.0), ("polyhedra", 0.65), ("poly-hexcore", 1.0)):
+        words = ("fill", case, "--surface", case / "s.stl", "--with", way, "--largest", 0.8, *finer)
+        run_tool(*words, *(("--square", ",".join(sides)) if way == "poly-hexcore" else ()))
+        r = run_parts.check(case)
+        assert r["ok"], f"{way}: {r['faults']}"
+        middle, volume = cells(case)
+        elsewhere = np.ones(len(volume), bool)
+        found = []
+        for place, inside in places.items():
+            own = inside(middle)
+            elsewhere &= ~own
+            # As much room as cells of the size asked for would take, or less
+            found.append((volume[own].mean() / of_one) ** (1 / 3) / size)
+            assert 0.4 < found[-1] < 1.15, f"{way}: cells of {found[-1]:.2f} times the size in {place}"
+        assert volume[elsewhere].max() > 0.05, "the whole mesh became fine"
+        print(f"  {way}: {r['cells']} cells, sizes {np.round(found, 2)} of those asked for")
+
+    # Several bodies: finer near the wall between two of them, on both sides of it
+    count = {}
+    for more in ((), ("--finer", "near:chip/chip_to_air,0.05", 0.04)):
+        case = b.work / "finer_bodies"
+        shutil.rmtree(case, ignore_errors=True)
+        run_parts.prepare(case)
+        (case / "constant/geometry").mkdir(parents=True, exist_ok=True)
+        for name in ("air", "chip", "heater"):
+            shutil.copy(b.parts / f"{name}.stl", case / f"constant/geometry/body_{name}.stl")
+        said = run_tool("fill-bodies", case, "--regions", "air,chip,heater", "--length", 0.1, "--with", "polyhedra", *more)
+        assert said.count(" match\n") == 2 and run_parts.check(case)["ok"], said
+        for name in ("air", "chip"):
+            log = subprocess.run(["checkMesh", "-region", name], cwd=case, capture_output=True, text=True).stdout
+            count.setdefault(name, []).append(int(re.search(r"cells: +(\d+)", log)[1]))
+    print(f"  cells of the bodies before and after: {count}")
+    assert all(after > 1.5 * before for before, after in count.values()), count
 
 
 @feature

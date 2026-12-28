@@ -28,10 +28,13 @@ mod quads;
 mod quality;
 mod remesh;
 mod share;
+mod sizes;
 mod skin;
 mod surface;
 mod sweep;
+mod tees;
 mod tidy;
+mod twins;
 mod together;
 #[cfg(test)]
 mod tests;
@@ -64,6 +67,10 @@ Making it better
   improve     [--non-orthogonality 65] [--skewness 3.5] [--pyramid 0.01] [--passes 20] [--hold-boundary] [--join]
                                                 points moved until no face is over the limits. With --join, cells that stay turned
                                                 over or skewed go into a neighbour or are divided
+              --whole [--weights 1,1,1,1] [--rounds 5]   all of the mesh, not only its faults: angle, skewness, bent faces and
+                                                jumps in size, as each counts. No measure gets a worse worst value
+              [--small 0.2]                  first take out edges and cells smaller than this share of those next to them
+              [--walls-too]                  layers and walls stay as they are without it
   morph       --patch name (--by x,y,z | --scale s|x,y,z [--about p] | --turn axis degrees [--about p])
               [--hold a,b]                   patches that stay; without it, those that do not touch this one
   refill      --around point --radius r      take out cells there and fill the hole again
@@ -85,7 +92,13 @@ From a surface mesh that stays as it is (Gmsh fills the space; it has to be on t
               [--walls a,b] [--symmetry c,d] [--only-surface]   the second writes the surface mesh alone, to look at
               [--bare e,f] [--cover name]   walls without layers; the name for openings that surface-wrap covered
               [--layers n --first h1 [--ratio 1.2 | --thickness t]]   layers on the walls; they run out where they do not fit
+              [--layers-on a,b n h1 ratio ...]   other layers on these walls; where two walls meet the fewest go on
               [--largest h] [--growth 0.3] [--rows 2]   cubes: the largest, how fast they grow, cells between them and the walls
+              [--finer place size ...]      cells no larger than size there, growing with the distance; also for surface-remesh.
+                                                A place is box:x0,y0,z0,x1,y1,z1 | ball:x,y,z,r | cylinder:x0,y0,z0,x1,y1,z1,r
+                                                | cone:x0,y0,z0,x1,y1,z1,r0,r1 | near:solid,distance
+              [--same-sides a,b]            two sides that repeat get the same faces, layers and all: pair-sides then joins
+                                                them. Give it to surface-remesh first
               [--square g,h]                these make a box square to the axes round it all, which cubes fill right
                                                 up to its sides: fewer and squarer cells in a large open flow
               [--cores n] [--gmsh program] [--as-made]   all cores unless told; --as-made leaves out the repairs
@@ -164,6 +177,8 @@ Surfaces (STL files instead of a case)
   surface-leak    a.stl --size h --inside point [--json file]   the widest way out, and how wide
   surface-remesh  a.stl -o b.stl --length l [--angle 30] [--bend degrees [--shortest s]] [--passes 6]
                   [--on solid length ...] [--growth 0.3]   other lengths on some solids, growing from where they meet the rest
+                  [--finer place size ...]     shorter edges in the places that fill has
+                  [--same-sides a,b]           side b becomes side a turned or moved, triangle for triangle
                   [--quads]                    triangles in pairs as squares, for fill --with hexahedra
   surface-pinch   a.stl -o b.stl --size s [--angle 30]   edges and faces narrower than s closed up
   surface-align   a.stl -o b.stl --patch name   turned so that this flat patch faces along an axis; then mesh, then
@@ -182,13 +197,14 @@ struct Args {
 /// How many words follow each option.
 fn words_after(option: &str) -> Option<usize> {
     Some(match option {
-        "--box" | "--turn" | "--body" | "--improve" | "--on" => 2,
-        "--hold-boundary" | "--join" | "--times" | "--stop" | "--thin" | "--both-ends" | "--standard-shapes" | "--hex-core" | "--tetrahedra" | "--all-hex" | "--apart" | "--as-made" | "--quads" | "--only-surface" | "--regions-apart" | "--outer-only" | "--region" | "--check" | "--dry" | "--ascii" => 0,
+        "--box" | "--turn" | "--body" | "--improve" | "--on" | "--finer" => 2,
+        "--layers-on" => 4,
+        "--hold-boundary" | "--join" | "--whole" | "--walls-too" | "--times" | "--stop" | "--thin" | "--both-ends" | "--standard-shapes" | "--hex-core" | "--tetrahedra" | "--all-hex" | "--apart" | "--as-made" | "--quads" | "--only-surface" | "--regions-apart" | "--outer-only" | "--region" | "--check" | "--dry" | "--ascii" => 0,
         "-o" | "--worst" | "--json" | "--walls" | "--square" | "--mesh" | "--outer" | "--room" | "--rows" | "--layers" | "--cell-zone" | "--patch" | "--scale"
         | "--about" | "--by" | "--mirror" | "--count" | "--tolerance" | "--thickness" | "--ratio" | "--along"
         | "--angle" | "--name" | "--into" | "--point" | "--normal" | "--zone" | "--patches" | "--type" | "--su2"
         | "--fluent" | "--cgns" | "--non-orthogonality" | "--skewness" | "--pyramid" | "--passes" | "--around"
-        | "--hold" | "--within" | "--wall" | "--regions" | "--direction" | "--surface" | "--size" | "--gap" | "--inside" | "--length" | "--bend" | "--shortest" | "--radius" | "--to" | "--first" | "--zones" | "--most" | "--symmetry" | "--cores" | "--mark" | "--flat"
+        | "--hold" | "--within" | "--wall" | "--regions" | "--direction" | "--surface" | "--size" | "--gap" | "--inside" | "--length" | "--bend" | "--shortest" | "--radius" | "--to" | "--first" | "--zones" | "--most" | "--symmetry" | "--cores" | "--mark" | "--flat" | "--weights" | "--rounds" | "--small" | "--same-sides"
         | "--with" | "--bare" | "--cover" | "--gmsh" | "--growth" | "--largest" | "--near" | "--merge" | "--holes" | "--pieces" | "--levels" | "--labels" => 1,
         _ => return None,
     })
@@ -232,7 +248,7 @@ impl Args {
         self.get(name).map_or(Ok(otherwise), |t| number(name, t))
     }
     fn count(&self, name: &str, otherwise: usize) -> Result<usize> {
-        self.get(name).map_or(Ok(otherwise), |t| t.parse().map_err(|_| format!("{name}: {t} is not a whole number")))
+        self.get(name).map_or(Ok(otherwise), |t| whole(name, t))
     }
     fn point(&self, name: &str) -> Result<Option<V3>> {
         self.get(name).map(|t| vector(name, t)).transpose()
@@ -251,6 +267,10 @@ impl Args {
 
 fn number(name: &str, text: &str) -> Result<f64> {
     text.parse().ok().filter(|x: &f64| x.is_finite()).ok_or(format!("{name}: {text} is not a number"))
+}
+
+fn whole(name: &str, text: &str) -> Result<usize> {
+    text.parse().map_err(|_| format!("{name}: {text} is not a whole number"))
 }
 
 fn vector(name: &str, text: &str) -> Result<V3> {
@@ -328,6 +348,8 @@ fn tolerance(args: &Args, mesh: &Mesh) -> Result<f64> {
 /// wall. In a case with several bodies, which `body` is then one of, a name need not be on every one of them.
 fn how_to_fill(body: &str, surface: &surface::Surface, shared: &[bool], args: &Args) -> Result<fill::Wish> {
     let mut walls = vec![false; surface.names.len()];
+    // Walls with layers of their own
+    let mut own_layers: Vec<Option<fill::layers::How>> = vec![None; surface.names.len()];
     let mut kinds: Vec<String> = shared.iter().map(|s| if *s { "wall" } else { "patch" }.to_string()).collect();
     for (option, kind, grows) in [("--walls", "wall", true), ("--symmetry", "symmetry", false), ("--bare", "wall", false)] {
         for name in args.get(option).into_iter().flat_map(|w| w.split(',')) {
@@ -341,10 +363,22 @@ fn how_to_fill(body: &str, surface: &surface::Surface, shared: &[bool], args: &A
             kinds[i] = kind.into();
         }
     }
+    for (_, v) in args.named.iter().filter(|x| x.0 == "--layers-on") {
+        let how = layers_of(whole("--layers-on", &v[1])?, number("--layers-on", &v[2])?, number("--layers-on", &v[3])?, None)?;
+        let mut found = false;
+        for name in v[0].split(',') {
+            for i in (0..walls.len()).filter(|i| fill::bodies::named(body, &surface.names[*i], name)) {
+                (walls[i], kinds[i], own_layers[i], found) = (true, "wall".into(), Some(how), true);
+            }
+        }
+        if !found && body.is_empty() {
+            return Err(format!("There is no solid {}", v[0]));
+        }
+    }
     let mut square = vec![];
     for name in args.get("--square").into_iter().flat_map(|w| w.split(',')) {
         match surface.names.iter().position(|n| fill::bodies::named(body, n, name)) {
-            Some(i) if walls[i] && args.count("--layers", 0)? > 0 => {
+            Some(i) if walls[i] && (args.count("--layers", 0)? > 0 || own_layers[i].is_some()) => {
                 return Err(format!("{name} cannot have layers and be a side of the --square box"));
             }
             Some(i) => square.push(i as u32),
@@ -358,22 +392,22 @@ fn how_to_fill(body: &str, surface: &surface::Surface, shared: &[bool], args: &A
     let quads = args.get("--with") == Some("hexahedra");
     // Hexahedra as high as they are wide, when nothing is said of layers. Half a square's area is a triangle's
     let count = args.count("--layers", if quads { 3 } else { 0 })?;
-    let mut layers = None;
+    let mut every = None;
     if count > 0 {
         let first = if quads && args.get("--first").is_none() { 0.93 * mean } else { number("--first", args.need("--first")?)? };
         let ratio = args.number("--ratio", if quads && args.get("--layers").is_none() { 1.0 } else { 1.2 })?;
-        let even = (0..count).map(|k| first * ratio.powi(k as i32)).sum();
-        let total = args.number("--thickness", even)?;
-        if !(first > 0.0 && ratio >= 1.0 && total >= first) || count > 200 {
-            return Err("Layers need --first above zero, --ratio of at least 1 and --thickness not below --first".into());
-        }
-        if walls.contains(&true) {
-            let held = shared.iter().zip(&walls).map(|(s, w)| *s && !w).collect();
-            layers = Some(fill::layers::Wish { walls, held, count, first, total });
-        } else if body.is_empty() {
+        let total = args.get("--thickness").map(|t| number("--thickness", t)).transpose()?;
+        every = Some(layers_of(count, first, ratio, total)?);
+        if !walls.contains(&true) && body.is_empty() {
             return Err("--layers needs --walls: the solids they grow from".into());
         }
     }
+    let grows: Vec<Option<fill::layers::How>> =
+        own_layers.iter().zip(&walls).map(|(own, wall)| own.or(every.filter(|_| *wall))).collect();
+    let layers = grows.iter().any(Option::is_some).then(|| {
+        let held = shared.iter().zip(&grows).map(|(s, w)| *s && w.is_none()).collect();
+        fill::layers::Wish { walls: grows, held }
+    });
     let with = match args.get("--with").unwrap_or("tetrahedra") {
         "tetrahedra" => fill::With::Tetrahedra,
         "hexcore" | "hexahedra" => fill::With::Hexcore,
@@ -386,9 +420,43 @@ fn how_to_fill(body: &str, surface: &surface::Surface, shared: &[bool], args: &A
         growth: args.number("--growth", 0.3)?,
         rows: args.number("--rows", 2.0)?,
     };
+    let finer = if body.is_empty() { finer(args, surface)? } else { Default::default() };
     let repair = if args.has("--as-made") { None } else { Some(limits(args)?) };
     let gmsh = args.get("--gmsh").unwrap_or("gmsh").into();
-    Ok(fill::Wish { with, layers, quads, gmsh, kinds, shared: shared.to_vec(), core, square, repair })
+    Ok(fill::Wish { with, layers, quads, gmsh, kinds, shared: shared.to_vec(), core, finer, square, repair, same: None })
+}
+
+fn layers_of(count: usize, first: f64, ratio: f64, total: Option<f64>) -> Result<fill::layers::How> {
+    let total = total.unwrap_or((0..count).map(|k| first * ratio.powi(k as i32)).sum());
+    if !(first > 0.0 && ratio >= 1.0 && total >= first) || count == 0 || count > 200 {
+        return Err("Layers need --first above zero, --ratio of at least 1 and --thickness not below --first".into());
+    }
+    Ok(fill::layers::How { count, first, total })
+}
+
+/// The two solids of `--same-sides a,b`.
+fn same_sides(args: &Args, surface: &surface::Surface) -> Result<Option<(u32, u32)>> {
+    let Some(names) = args.get("--same-sides") else { return Ok(None) };
+    let find = |name: &str| {
+        let i = surface.names.iter().position(|n| n == name);
+        i.map(|i| i as u32).ok_or(format!("--same-sides {names}: there is no solid {name}"))
+    };
+    let (a, b) = names.split_once(',').ok_or("--same-sides needs two names as a,b")?;
+    match (find(a)?, find(b)?) {
+        (a, b) if a == b => Err("--same-sides needs two different sides".into()),
+        both => Ok(Some(both)),
+    }
+}
+
+/// The places of `--finer`.
+fn finer(args: &Args, surface: &surface::Surface) -> Result<sizes::Sizes> {
+    let mut finer = sizes::Sizes::new(args.number("--growth", 0.3)?);
+    for (text, size) in args.pairs("--finer") {
+        if !finer.add(text, number("--finer", size)?, surface, |s, name| surface.names[s as usize] == name)? {
+            return Err(format!("--finer {text}: there is no solid of that name"));
+        }
+    }
+    Ok(finer)
 }
 
 /// A volume mesh from a surface mesh that is kept as it is.
@@ -400,6 +468,9 @@ fn fill_volume(case: &Path, args: &Args) -> Result<()> {
         println!("{turned} triangles faced the wrong way and were turned round");
     }
     fill::par::use_threads(args.count("--cores", 0)?);
+    if let Some(say) = skin::narrow(&surface) {
+        println!("{say}");
+    }
     let mut covered = None;
     if let (Some(name), Some(i)) = (args.get("--cover"), surface.names.iter().position(|n| n == "cover")) {
         if surface.names.iter().any(|n| n == name) {
@@ -409,6 +480,19 @@ fn fill_volume(case: &Path, args: &Args) -> Result<()> {
         covered = Some(i);
     }
     let mut wish = how_to_fill("", &surface, &vec![false; surface.names.len()], args)?;
+    if let Some((a, b)) = same_sides(args, &surface)? {
+        for s in [a, b] {
+            if wish.layers.as_ref().is_some_and(|l| l.walls[s as usize].is_some()) || wish.square.contains(&s) {
+                return Err(format!("--same-sides: {} cannot have layers or be a side of the --square box", surface.names[s as usize]));
+            }
+            // Faces that depend on nothing but the surface come out alike
+            wish.shared[s as usize] = true;
+        }
+        if wish.quads {
+            return Err("--same-sides is not for --with hexahedra: sweep the body from one side to the other".into());
+        }
+        wish.same = Some((a, b));
+    }
     if let Some(i) = covered {
         wish.kinds[i] = "wall".into();
     }
@@ -445,7 +529,10 @@ fn fill_bodies(case: &Path, args: &Args) -> Result<()> {
             passes: args.count("--passes", 6)?,
             on: vec![],
             growth: args.number("--growth", 0.3)?,
+            finer: Default::default(),
+            same: None,
         },
+        finer: args.pairs("--finer").into_iter().map(|(t, l)| Ok((t.to_string(), number("--finer", l)?))).collect::<Result<_>>()?,
         on: args.pairs("--on").into_iter().map(|(n, l)| Ok((n.to_string(), number("--on", l)?))).collect::<Result<_>>()?,
         only_surface: args.has("--only-surface"),
     };
@@ -592,8 +679,33 @@ fn run() -> Result<()> {
         }
         "improve" => {
             let (limits, passes, hold) = (limits(&args)?, args.count("--passes", 20)?, args.has("--hold-boundary"));
+            let apart = !(mesh.cell_zones.is_empty() && mesh.face_zones.is_empty());
+            if let Some(share) = args.get("--small") {
+                let share = number("--small", share)?;
+                if !(share > 0.0 && share < 1.0) {
+                    return Err("--small is a share of the edges or cells next to it, between 0 and 1".into());
+                }
+                if apart {
+                    return Err("--small is for meshes without named sets of cells or faces: they would not fit the new cells".into());
+                }
+                let (new, taken) = improve::small::take_out(&mesh, share, limits, args.has("--walls-too"))?;
+                println!("{} short edges and {} small cells taken out", taken.edges, taken.cells);
+                mesh = new;
+            }
+            if args.has("--whole") {
+                let list = args.get("--weights").unwrap_or("1,1,1,1");
+                let of: Vec<f64> = list.split(',').map(|x| number("--weights", x)).collect::<Result<_>>()?;
+                let [angle, skewness, bent, ratio] = of[..] else {
+                    return Err("--weights takes four numbers: angle,skewness,bent faces,volume ratio".into());
+                };
+                let weights = improve::whole::Weights { angle, skewness, bent, ratio };
+                let wish = improve::whole::Wish { weights, limits, rounds: args.count("--rounds", 5)?, walls_too: args.has("--walls-too") };
+                let (new, moved) = improve::whole::settle(&mesh, &wish);
+                print!("{moved} points moved\n{}", improve::whole::compare(&mesh, &new));
+                return write(&new);
+            }
             let done = if args.has("--join") {
-                if !(mesh.cell_zones.is_empty() && mesh.face_zones.is_empty()) {
+                if apart {
                     return Err("--join is for meshes without named sets of cells or faces: they would not fit the new cells".into());
                 }
                 improve::repair(&mesh, limits, passes, |_| hold)
@@ -1116,7 +1228,18 @@ fn on_surface(command: &str, args: &Args) -> Result<()> {
         }
         "surface-pinch" => {
             let (new, said) = pinch::pinch(&s, size("--size")?, args.number("--angle", 30.0)?);
-            println!("{} short edges and {} narrow faces closed, {} left", said.edges, said.narrow, said.left);
+            println!("{} short edges and {} narrow faces closed", said.edges, said.narrow);
+            println!("Under the size still: {} edges, {} narrow faces", said.short, said.thin);
+            if let Some(at) = said.crossings.first() {
+                return Err(format!(
+                    "The surface would pass through itself in {} places, first at {} {} {}. Try another --size, or surface-wrap",
+                    said.crossings.len(),
+                    at[0],
+                    at[1],
+                    at[2]
+                )
+                .into());
+            }
             println!("The volume was {} and is {}", s.volume(), new.volume());
             return write(&new);
         }
@@ -1146,17 +1269,22 @@ fn on_surface(command: &str, args: &Args) -> Result<()> {
                     })
                     .collect::<Result<_>>()?,
                 growth: args.number("--growth", 0.3)?,
+                finer: finer(args, &s)?,
+                same: same_sides(args, &s)?,
             };
-            if args.has("--quads") && (!wish.on.is_empty() || wish.turn > 0.0) {
-                return Err("Squares have one --length everywhere: leave --on and --bend out".into());
+            if args.has("--quads") && (!wish.on.is_empty() || wish.turn > 0.0 || !wish.finer.is_empty() || wish.same.is_some()) {
+                return Err("Squares have one --length everywhere: leave --on, --finer, --bend and --same-sides out".into());
             }
-            let even = if args.has("--quads") { quads::squares(&s, &wish) } else { remesh::remesh(&s, &wish) };
+            let even = if args.has("--quads") { quads::squares(&s, &wish) } else { remesh::remesh(&s, &wish)? };
             let (new, left) = skin::unfold(&even);
             if args.has("--quads") {
                 println!("{}", quads::report(&new, wish.angle));
             }
             if left > 0 {
                 println!("{left} pairs of triangles are folded onto each other");
+            }
+            if let Some(say) = skin::narrow(&new) {
+                println!("{say}");
             }
             return write(&new);
         }
