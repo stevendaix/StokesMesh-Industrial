@@ -30,4 +30,13 @@ class CADIntegration(unittest.TestCase):
                     self.assertEqual(len(report["faces"]),6)
                     self.assertGreater(sum(report["triangle_counts"].values()),12)
                     self.assertTrue(out.exists())
+                    vertices = [tuple(map(float, line.split()[1:]))
+                                for line in out.read_text().splitlines() if line.startswith("vertex ")]
+                    for axis, expected in enumerate((.01,.02,.03)):
+                        self.assertAlmostEqual(min(p[axis] for p in vertices),0.)
+                        self.assertAlmostEqual(max(p[axis] for p in vertices),expected)
+                    volume6 = 0.
+                    for a,b,c in zip(vertices[::3],vertices[1::3],vertices[2::3]):
+                        volume6 += a[0]*(b[1]*c[2]-b[2]*c[1]) + a[1]*(b[2]*c[0]-b[0]*c[2]) + a[2]*(b[0]*c[1]-b[1]*c[0])
+                    self.assertAlmostEqual(volume6/6, .01*.02*.03, places=12)
                     self.assertTrue(out.with_suffix(".faces.json").exists())

@@ -18,4 +18,18 @@ Baseline: upstream `6e50bf265d2b2828c6fee04e45e2f34f58863260`. GPLv3 or later fo
 No production release until an independent build, license/dependency inventory, positive cell volumes, boundary and material zone conservation, and real Fluent import are demonstrated. Separate the GUI (not GPL) from this fork. Never commit private geometries or solver license data. Upstream changes should be merged deliberately; no changes to CFDX are part of this repository.
 
 ## Known prototype limits
-CAD adapter uses OCC through Gmsh's Python API; exports a faceted STL and JSON metadata, not analytic BREP through the volume mesher. Only one closed solid is accepted. CAD names supplied explicitly; OCC entity tags are not guaranteed stable across re-imports. CAD scaling applies to coordinates returned by Gmsh after import, not necessarily native file units. IGES, multi-body, extraction of coolant volumes, and geometry repair remain unqualified. Fluent zone writer rejects unsupported patch types and fluid-solid internal faces; wall-shadow generation and streaming output are pending.
+CAD adapter uses OCC through Gmsh's Python API; exports a faceted STL and JSON metadata, not analytic BREP through the volume mesher. Only one closed solid with one connected shell is accepted; cavities and disconnected shells are explicitly rejected until nesting is supported. CAD names supplied explicitly; OCC entity tags are not guaranteed stable across re-imports. CAD scaling applies to coordinates returned by Gmsh after import, not necessarily native file units. IGES, multi-body, extraction of coolant volumes, and geometry repair remain unqualified. Fluent zone writer rejects unsupported patch types and fluid-solid internal faces; wall-shadow generation and streaming output are pending.
+
+## Upstream-first contributions
+
+Keep each general-purpose change on a branch based on upstream main, with an English rationale, a reproducer/regression test, and no unrelated industrial changes. Review in this fork first. Submit to dhanninacs/StokesMesh only after qualification and explicit review approval; do not assume merge acceptance. Preserve upstream GPL notices and license terms. No CONTRIBUTING.md or CLA.md found at the standard root/.github paths at the baseline; confirm maintainer-specific requirements before submitting.
+
+Proposed sequence:
+1. Gmsh stale output protection (independent branch `upstream/gmsh-fresh-output`, fork PR #2).
+2. Gmsh failure handling and malformed mesh reader regression tests, keeping supported-version behavior explicit.
+3. Isolated quality/strict fill fallback improvements and diagnostics.
+4. Fluent cell zones, followed by verified fluid-solid wall/shadow handling and streaming export.
+5. Optional CAD adapter and Python API, without mandatory dependencies for the Rust CLI.
+6. Layer, poly-hexcore and scalability changes supported by reproducible benchmarks.
+
+Synchronize upstream frequently; avoid sweeping rewrites and keep unqualified CAD/Fluent features off the release branch.

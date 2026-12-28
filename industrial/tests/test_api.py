@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from stokesmesh_industrial import Mesher, MeshOptions, cad_to_surface
+from stokesmesh_industrial.cad import _orient_closed_shell
 
 class TestAPI(unittest.TestCase):
     def test_invalid_options(self):
@@ -19,7 +20,7 @@ class TestAPI(unittest.TestCase):
             with patch("subprocess.run") as run:
                 m.generate(p,MeshOptions(layers=3,walls=("wall",)))
                 args=run.call_args.args[0]
-                self.assertIn(str(p),args)
+                self.assertIn(str(p.resolve()),args)
                 self.assertIn("poly-hexcore",args)
                 self.assertIn("--first",args)
                 self.assertTrue(run.call_args.kwargs["check"])
@@ -41,6 +42,18 @@ class TestAPI(unittest.TestCase):
             self.assertIn("metal",run.call_args.args[0])
             with self.assertRaises(ValueError):
                 m.export_fluent(Path(d)/"x.msh",solid_zones=("metal",))
+
+    def test_shell_orientation(self):
+        a,b,c,d = (0.,0.,0.), (1.,0.,0.), (0.,1.,0.), (0.,0.,1.)
+        groups = {"wall": [(a,b,c), (a,b,d), (a,d,c)], "outlet": [(b,c,d)]}
+        fixed = _orient_closed_shell(groups)
+        self.assertEqual(len(fixed["wall"]),3)
+        self.assertEqual(fixed["outlet"],[(b,c,d)])
+        self.assertIn((a,c,b),fixed["wall"])
+        with self.assertRaisesRegex(ValueError,"open or non-manifold"):
+            _orient_closed_shell({"wall": groups["wall"]})
+        with self.assertRaisesRegex(ValueError,"open or non-manifold"):
+            _orient_closed_shell({"wall": groups["wall"] + [(a,b,c)], "outlet": groups["outlet"]})
 
     def test_invalid_cad_format(self):
         with tempfile.TemporaryDirectory() as d:

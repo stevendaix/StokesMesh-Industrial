@@ -12,6 +12,59 @@ import json
 CAD_EXTENSIONS = {".step", ".stp", ".iges", ".igs", ".brep"}
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*\Z")
 
+def _orient_closed_shell(groups):
+    """Orient one connected, closed triangular shell without changing patch membership."""
+    triangles = [(name, tri) for name, tris in groups.items() for tri in tris]
+    edges = {}
+    for i, (_, (a, b, c)) in enumerate(triangles):
+        if len({a, b, c}) != 3 or not all(math.isfinite(x) for p in (a, b, c) for x in p):
+            raise ValueError("degenerate or non-finite CAD triangle")
+        u = [b[k]-a[k] for k in range(3)]
+        v = [c[k]-a[k] for k in range(3)]
+        if math.hypot(u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]) == 0:
+            raise ValueError("zero area CAD triangle")
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = tuple(sorted((u, v)))
+            edges.setdefault(key, []).append((i, u == key[0]))
+    neighbours = [[] for _ in triangles]
+    for incident in edges.values():
+        if len(incident) != 2:
+            raise ValueError("CAD triangulation is open or non-manifold")
+        (i, forward_i), (j, forward_j) = incident
+        # Identical edge directions require exactly one triangle to be flipped.
+        different = forward_i == forward_j
+        neighbours[i].append((j, different))
+        neighbours[j].append((i, different))
+    if not triangles:
+        raise ValueError("empty CAD shell")
+    flips = {0: False}
+    pending = [0]
+    while pending:
+        i = pending.pop()
+        for j, different in neighbours[i]:
+            wanted = flips[i] ^ different
+            if j in flips:
+                if flips[j] != wanted:
+                    raise ValueError("CAD shell has inconsistent orientation")
+            else:
+                flips[j] = wanted
+                pending.append(j)
+    if len(flips) != len(triangles):
+        raise ValueError("prototype requires one connected shell; cavities are not supported")
+    oriented = [(name, (a, c, b) if flips[i] else (a, b, c))
+                for i, (name, (a, b, c)) in enumerate(triangles)]
+    origin = oriented[0][1][0]
+    def six_volume(tri):
+        a, b, c = ([p[k]-origin[k] for k in range(3)] for p in tri)
+        return a[0]*(b[1]*c[2]-b[2]*c[1]) + a[1]*(b[2]*c[0]-b[0]*c[2]) + a[2]*(b[0]*c[1]-b[1]*c[0])
+    volume = math.fsum(six_volume(tri) for _, tri in oriented)
+    if not math.isfinite(volume) or volume == 0:
+        raise ValueError("CAD shell has no finite nonzero enclosed volume")
+    result = {name: [] for name in groups}
+    for name, (a, b, c) in oriented:
+        result[name].append((a, c, b) if volume < 0 else (a, b, c))
+    return result
+
 def cad_to_surface(source, destination, *, size_m, metres_per_unit, face_names=None):
     source = Path(source).resolve(strict=True)
     destination = Path(destination).resolve()
@@ -61,16 +114,7 @@ def cad_to_surface(source, destination, *, size_m, metres_per_unit, face_names=N
                     tris.append((a,b,c) if sign > 0 else (a,c,b))
         if not all(groups.values()):
             raise ValueError("empty boundary patch")
-        # Check closed, consistently oriented triangle topology before writing.
-        directed = {}
-        for tris in groups.values():
-            for a,b,c in tris:
-                if len({a,b,c}) != 3:
-                    raise ValueError("degenerate triangle")
-                for u,v in ((a,b),(b,c),(c,a)):
-                    directed[(u,v)] = directed.get((u,v),0)+1
-        if any(n != 1 or directed.get((v,u)) != 1 for (u,v),n in directed.items()):
-            raise ValueError("CAD triangulation is open or non-manifold")
+        groups = _orient_closed_shell(groups)
         with destination.open("x", encoding="ascii") as f:
             for name, tris in groups.items():
                 f.write(f"solid {name}\n")
