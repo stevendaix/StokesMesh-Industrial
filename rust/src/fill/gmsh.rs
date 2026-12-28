@@ -150,10 +150,19 @@ fn run(folder: &Path, program: &str, name: &str, dimension: &str, script: &str) 
 }
 
 /// The cells with `N` corners in a binary file of version 4.1, where `wanted` is their kind: 4 for tetrahedra, 2 for
-/// triangles.
+/// triangles. On parse failure, `points` is left unchanged.
 pub fn read<const N: usize>(bytes: &[u8], points: &mut Vec<V3>, sent: &[V3], used: &[u32], wanted: i32) -> Option<Vec<[u32; N]>> {
+    let original_len = points.len();
+    let result = read_inner(bytes, points, sent, used, wanted);
+    if result.is_none() {
+        points.truncate(original_len);
+    }
+    result
+}
+
+fn read_inner<const N: usize>(bytes: &[u8], points: &mut Vec<V3>, sent: &[V3], used: &[u32], wanted: i32) -> Option<Vec<[u32; N]>> {
     let find = |from: usize, what: &[u8]| -> Option<usize> {
-        bytes[from..].windows(what.len()).position(|w| w == what).map(|i| from + i + what.len())
+        bytes.get(from..)?.windows(what.len()).position(|w| w == what).map(|i| from + i + what.len())
     };
     let int = |at: usize| Some(i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let long = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?) as usize);
@@ -212,4 +221,46 @@ pub fn read<const N: usize>(bytes: &[u8], points: &mut Vec<V3>, sent: &[V3], use
         }
     }
     Some(cells)
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    fn node_block() -> Vec<u8> {
+        let mut bytes = b"$Nodes\n".to_vec();
+        for n in [1u64, 4, 1, 4] { bytes.extend(n.to_le_bytes()); }
+        for n in [3i32, 1, 0] { bytes.extend(n.to_le_bytes()); }
+        bytes.extend(4u64.to_le_bytes());
+        for n in 1u64..=4 { bytes.extend(n.to_le_bytes()); }
+        for p in [[0.0f64, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            for x in p { bytes.extend(x.to_le_bytes()); }
+        }
+        bytes.extend(b"\n$EndNodes\n");
+        bytes
+    }
+
+    #[test]
+    fn failed_gmsh_read_does_not_append_points() {
+        let original = vec![[9.0, 9.0, 9.0]];
+        let mut points = original.clone();
+        let bytes = node_block(); // No element section: failure after reading nodes.
+        assert!(read::<4>(&bytes, &mut points, &[], &[], 4).is_none());
+        assert_eq!(points, original);
+    }
+
+    #[test]
+    fn valid_gmsh_read_appends_points() {
+        let mut bytes = node_block();
+        bytes.extend(b"$Elements\n");
+        for n in [1u64, 1, 1, 1] { bytes.extend(n.to_le_bytes()); }
+        for n in [3i32, 1, 4] { bytes.extend(n.to_le_bytes()); }
+        bytes.extend(1u64.to_le_bytes());
+        for n in [1u64, 1, 2, 3, 4] { bytes.extend(n.to_le_bytes()); }
+        bytes.extend(b"\n$EndElements\n");
+        let mut points = vec![[9.0, 9.0, 9.0]];
+        assert_eq!(read::<4>(&bytes, &mut points, &[], &[], 4), Some(vec![[1, 2, 3, 4]]));
+        assert_eq!(points.len(), 5);
+        assert_eq!(points[4], [0.0, 0.0, 1.0]);
+    }
 }
