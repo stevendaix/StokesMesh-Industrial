@@ -27,6 +27,12 @@ const fn knob(name: &'static str, takes: &'static str, otherwise: &'static str, 
 const CORES: Knob = knob("--cores", "whole number", "all", "threads; the mesh is the same");
 const ANGLE: Knob = knob("--angle", "degrees", "30", "edges that turn by more are kept sharp; larger keeps fewer");
 const WORST_ANGLE: Knob = knob("--non-orthogonality", "degrees", "65", "faces over it are repaired; checkMesh warns at 70");
+const FINER: Knob = knob(
+    "--finer",
+    "place size, repeated",
+    "none",
+    "cells no larger than size in a box, ball, cylinder or cone, or near a solid: a wake behind a body. Give surface-remesh the same",
+);
 const WORST_SKEW: Knob = knob("--skewness", "number", "3.5", "faces over it are repaired; checkMesh fails at 4");
 
 /// The commands of the usual loop, in its order: a surface, a mesh from it, a look, a repair.
@@ -75,9 +81,11 @@ const TOOLS: &[Tool] = &[
         knobs: &[
             knob("--length", "length", "needed", "edges of the triangles: half of it makes 4 times the triangles, about 8 times the cells"),
             knob("--on", "solid length", "none", "another length on one solid; repeat for more"),
+            FINER,
             knob("--growth", "number", "0.3", "how fast lengths grow away from a finer solid; smaller is smoother and makes more cells"),
             knob("--bend", "degrees", "off", "triangles get shorter where the surface turns by more than this along one"),
             knob("--shortest", "length", "a tenth of --length", "no edge is made shorter by --bend"),
+            knob("--same-sides", "a,b", "none", "the two sides of one passage of many, each the other turned or moved: the same triangles on both, for a periodic pair"),
             knob("--quads", "", "off", "triangles in pairs as squares, for fill --with hexahedra; one length everywhere"),
             ANGLE,
             knob("--passes", "whole number", "6", "rounds of evening out"),
@@ -98,11 +106,14 @@ const TOOLS: &[Tool] = &[
             knob("--first", "length", "needed with --layers", "height of the first layer"),
             knob("--ratio", "number", "1.2", "each layer over the one before; above 1.3 costs accuracy"),
             knob("--thickness", "length", "from --ratio", "height of all layers together"),
+            knob("--layers-on", "a,b n h1 ratio", "none", "other layers on these walls, repeated: how many, height of the first, ratio"),
             knob("--bare", "a,b", "none", "walls without layers"),
             knob("--largest", "length", "4 triangles", "the largest cube inside"),
             knob("--growth", "number", "0.3", "how fast cubes grow away from the walls; smaller makes more cells"),
             knob("--rows", "number", "2", "other cells between the walls and the cubes; more is smoother"),
-            knob("--square", "a,b", "none", "solids that make a box square to the axes round everything; cubes fill up to its sides"),
+            FINER,
+            knob("--square", "a,b", "none", "solids that make a box square to the axes round everything; cubes fill up to its sides, but for the ground round a body that stands on one"),
+            knob("--same-sides", "a,b", "none", "sides made alike by surface-remesh stay so, layers and all; then pair-sides --patches a,b"),
             knob("--as-made", "", "off", "leave the repairs out"),
             WORST_ANGLE,
             WORST_SKEW,
@@ -173,6 +184,11 @@ const TOOLS: &[Tool] = &[
             knob("--passes", "whole number", "20", "rounds; it stops by itself when nothing helps any more"),
             knob("--hold-boundary", "", "off", "points on the walls stay where they are"),
             knob("--join", "", "off", "cells that stay turned over or skewed go into a neighbour or are divided"),
+            knob("--whole", "", "off", "not only the faults: angles, skewness, bent faces and jumps in size all get smaller"),
+            knob("--weights", "four numbers", "1,1,1,1", "with --whole, what each of these counts for: angle, skewness, bent faces, jumps in size"),
+            knob("--rounds", "whole number", "5", "with --whole, how often every point has its turn"),
+            knob("--small", "share", "off", "first take out edges and cells smaller than this share of those next to them, 0.2 say"),
+            knob("--walls-too", "", "off", "with --whole and --small, layers may change too, and with --whole points slide along the walls"),
         ],
     },
     Tool {
@@ -321,7 +337,7 @@ const RULES: &[Rule] = &[
         4.0,
         true,
         "skewed faces",
-        &["improve <case>", "improve <case> --join", "surface-pinch before surface-remesh: a tiny edge of the CAD model is a usual cause", "a shorter --on length there"],
+        &["improve <case>", "improve <case> --join", "surface-pinch before and after surface-remesh: a tiny edge of the CAD model is a usual cause", "a shorter --on length there"],
     ),
     (
         "non-orthogonality",
@@ -375,7 +391,7 @@ fn faults(mesh: &Mesh, g: &Geometry, cells: &quality::Cells) -> Vec<Fault> {
             limit: 0.2 * usual,
             at: g.cell_centre[small],
             near: near(g.cell_centre[small]),
-            tries: &["merge-cells <case> --near the place", "surface-pinch before surface-remesh"],
+            tries: &["merge-cells <case> --near the place", "surface-pinch before and after surface-remesh"],
         });
     }
     out
@@ -429,7 +445,7 @@ mod tests {
                 let words = crate::words_after(k.name).unwrap_or_else(|| panic!("there is no {}", k.name));
                 let bare = k.takes.is_empty();
                 // `advise --json` prints, so it takes nothing there
-                let right = if ["--on", "--box", "--turn"].contains(&k.name) { words == 2 } else { words == !bare as usize || k.name == "--json" && ["advise", "layers-seen"].contains(&t.name) };
+                let right = if ["--on", "--box", "--turn", "--finer"].contains(&k.name) { words == 2 } else if k.name == "--layers-on" { words == 4 } else { words == !bare as usize || k.name == "--json" && ["advise", "layers-seen"].contains(&t.name) };
                 assert!(right, "{} {}", t.name, k.name);
             }
         }

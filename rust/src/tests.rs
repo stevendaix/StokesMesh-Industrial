@@ -209,6 +209,56 @@ fn cells_are_written_with_their_corners_in_order() {
     }
 }
 
+/// A block whose inner points are each moved a little, the same way every time.
+fn shaken(n: usize, by: f64) -> Mesh {
+    let mut m = block(n);
+    for (i, p) in m.points.iter_mut().enumerate() {
+        if p.iter().all(|x| *x > 1e-9 && *x < 1.0 - 1e-9) {
+            let push = |k: usize| ((i * (7 + 6 * k) + k) as f64 * 0.618).fract() - 0.5;
+            *p = add(*p, [by * push(0), by * push(1), by * push(2)]);
+        }
+    }
+    m
+}
+
+fn average(m: &Mesh, name: &str) -> f64 {
+    let v = quality::measure(m).into_iter().find(|x| x.name == name).unwrap().values;
+    v.iter().sum::<f64>() / v.len() as f64
+}
+
+#[test]
+fn the_whole_gets_better_and_the_outside_stays() {
+    let m = shaken(6, 0.1);
+    let weights = improve::whole::Weights { angle: 1.0, skewness: 1.0, bent: 1.0, ratio: 1.0 };
+    let limits = improve::Limits { non_orthogonality: 65.0, skewness: 3.5, pyramid: 0.01 };
+    let (new, moved) = improve::whole::settle(&m, &improve::whole::Wish { weights, limits, rounds: 5, walls_too: false });
+    assert!(moved > 100);
+    for name in ["non-orthogonality", "skewness", "face warpage"] {
+        assert!(average(&new, name) < 0.4 * average(&m, name), "{name}: {} {}", average(&new, name), average(&m, name));
+    }
+    let outer = (m.n_internal()..m.faces.len()).flat_map(|f| m.faces[f].to_vec());
+    assert!(outer.map(|p| p as usize).all(|p| m.points[p] == new.points[p]));
+    assert!((new.geometry().cell_volume.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn a_tiny_cell_goes() {
+    let mut m = block(5);
+    let least = |m: &Mesh| m.geometry().cell_volume.iter().copied().fold(f64::MAX, f64::min);
+    for p in m.points.iter_mut().filter(|p| p.iter().all(|x| (0.39..0.61).contains(x))) {
+        *p = add([0.5; 3], mul(sub(*p, [0.5; 3]), 0.1));
+    }
+    assert!(least(&m) < 1e-5);
+    let limits = improve::Limits { non_orthogonality: 65.0, skewness: 3.5, pyramid: 0.01 };
+    let (new, taken) = improve::small::take_out(&m, 0.3, limits, false).unwrap();
+    assert!(taken.cells + taken.edges > 0 && least(&new) > 1e-3, "{} {} {}", taken.cells, taken.edges, least(&new));
+    assert!((new.geometry().cell_volume.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+    assert_eq!(new.patches.iter().map(|p| p.size).sum::<usize>(), 150);
+    // Nothing is small where all are alike
+    let (same, taken) = improve::small::take_out(&block(4), 0.3, limits, false).unwrap();
+    assert_eq!((taken.cells, taken.edges, same.n_cells()), (0, 0, 64));
+}
+
 const LIMITS: improve::Limits = improve::Limits { non_orthogonality: 40.0, skewness: 1.0, pyramid: 0.05 };
 
 #[test]
@@ -500,8 +550,8 @@ fn a_sheet_gets_a_thickness() {
 #[test]
 fn triangles_are_made_even() {
     let s = skin(1);
-    let wish = remesh::Wish { length: 0.12, angle: 30.0, turn: 0.0, shortest: 0.01, passes: 6, on: vec![], growth: 0.3 };
-    let r = remesh::remesh(&s, &wish);
+    let wish = remesh::Wish { length: 0.12, angle: 30.0, turn: 0.0, shortest: 0.01, passes: 6, on: vec![], growth: 0.3, finer: Default::default(), same: None };
+    let r = remesh::remesh(&s, &wish).unwrap();
     closed(&r);
     assert!((r.volume() - 1.0).abs() < 1e-9, "volume {}", r.volume());
     let mut worst = f64::MAX;
@@ -676,6 +726,79 @@ fn check_pair(m: &Mesh, there: impl Fn(V3) -> V3) {
     }
 }
 
+/// The two sides of a box, and of a twisted passage made from it, with different triangles to begin with.
+#[test]
+fn sides_that_repeat_get_the_same_triangles_and_layers() {
+    let mut s = skin(1);
+    (s.names[0], s.names[1]) = ("left".into(), "right".into());
+    // The other diagonal on one of them
+    let right: Vec<usize> = (0..s.triangles.len()).filter(|t| s.solid[*t] == 1).collect();
+    let [a, b, c] = s.triangles[right[0]];
+    let d = s.triangles[right[1]][2];
+    (s.triangles[right[0]], s.triangles[right[1]]) = ([a, b, d], [b, c, d]);
+    let same = Some((0, 1));
+    let alike = |s: &Surface, there: &dyn Fn(V3) -> V3| {
+        let side = |of: u32| (0..s.triangles.len()).filter(move |t| s.solid[*t] == of).map(|t| mean(s.corners(t)));
+        let (a, b): (Vec<V3>, Vec<V3>) = (side(0).map(there).collect(), side(1).collect());
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().all(|p| b.iter().any(|q| dist(*p, *q) < 1e-9)));
+        assert!(s.edges().values().all(|e| e.len() == 2));
+        a.len()
+    };
+    let flat = remesh::remesh(&s, &remesh::Wish { same, ..wish(0.15) }).unwrap();
+    alike(&flat, &|p| add(p, [1.0, 0.0, 0.0]));
+
+    let mut bent = flat;
+    for p in &mut bent.points {
+        *p = turn([0.0, 1.0 + p[1], p[2]], [0.0, 0.0, 1.0], -0.7 * p[0] - 0.4 * p[2]);
+    }
+    let there = |p: V3| turn(p, [0.0, 0.0, 1.0], -0.7);
+    let fine = remesh::remesh(&bent, &remesh::Wish { same, on: vec![(2, 0.06)], ..wish(0.1) }).unwrap();
+    assert!(alike(&fine, &there) > 100);
+    assert!((fine.volume() / bent.volume() - 1.0).abs() < 0.01);
+
+    let how = fill::layers::How { count: 4, first: 0.005, total: 0.03 };
+    let layers = fill::layers::Wish { walls: (0..6).map(|i| (i > 1).then_some(how)).collect(), held: vec![false; 6] };
+    let front = fill::layers::grow(&fine, &layers, same).unwrap();
+    let at = |t: &[u32; 3]| mean(t.map(|p| front.points[p as usize]));
+    let side = |of: u32| -> Vec<V3> {
+        let own = front.triangles.iter().zip(&front.from).filter(|x| matches!(x.1, fill::layers::From::Patch(p) if *p == of));
+        own.map(|x| at(x.0)).collect()
+    };
+    let (a, b) = (side(0), side(1));
+    assert!(a.len() > 50 && a.len() == b.len());
+    assert!(a.iter().all(|p| b.iter().any(|q| dist(there(*p), *q) < 1e-9)));
+    // Only one of the two remeshed: that has to be said
+    let one = remesh::remesh(&bent, &wish(0.1)).unwrap();
+    assert!(fill::layers::grow(&one, &layers, same).err().unwrap().contains("--same-sides left,right"));
+}
+
+/// What is rebuilt keeps a pair a pair.
+#[test]
+fn a_pair_stays_one_when_the_mesh_is_changed() {
+    let mut m = block(4);
+    edit::map_points(&mut m, |p| add(p, [0.0, 0.08 * (7.0 * p[2]).sin() * p[1] * (1.0 - p[1]), 0.0]));
+    periodic::pair(&mut m, 0, 1).unwrap();
+    let there = |p| add(p, [1.0, 0.0, 0.0]);
+    check_pair(&m, there);
+    let mut order: Vec<usize> = (0..m.n_cells()).collect();
+    order.sort_by_key(|c| (c * 7919) % 101);
+    // The same cells in another order
+    let (mut b, cells) = (crate::build::Builder::from(&m), m.cells());
+    for f in m.n_internal()..m.faces.len() {
+        b.boundary(&m.faces[f], m.patch_of(f));
+    }
+    for c in order {
+        b.cells.push(cells[c].iter().map(|(f, out)| if *out { m.faces[*f as usize].to_vec() } else { crate::build::reversed(&m.faces[*f as usize]) }).collect());
+    }
+    check_pair(&b.finish().unwrap(), there);
+    // Points on paired sides do not move, however bad the cells are
+    let limits = improve::Limits { non_orthogonality: 10.0, skewness: 0.1, pyramid: 0.01 };
+    let done = improve::improve(&m, limits, 5, |_| false);
+    assert!(done.moved > 0);
+    check_pair(&done.mesh, there);
+}
+
 #[test]
 fn a_rounded_edge_is_told_from_a_sharp_one() {
     let square = |a: V3, b: V3, c: V3, d: V3| [[a, b, c], [a, c, d]];
@@ -834,7 +957,7 @@ fn a_tiny_step_is_pinched_out() {
     let s = stepped(0.01);
     assert!((s.volume() - 4.02).abs() < 1e-12);
     let (new, said) = crate::pinch::pinch(&s, 0.05, 30.0);
-    assert_eq!(said.left, 0, "{said:?}");
+    assert_eq!((said.short, said.thin), (0, 0), "{said:?}");
     let c = crate::surface::check(&new);
     assert!(c.open_edges == 0 && c.crowded_edges == 0 && c.turned_edges == 0);
     assert!((new.volume() - 4.0).abs() < 0.03, "{}", new.volume());
@@ -891,7 +1014,7 @@ fn binary_faces_written_one_by_one_are_read() {
 }
 
 fn wish(length: f64) -> remesh::Wish {
-    remesh::Wish { length, angle: 30.0, turn: 0.0, shortest: 0.1 * length, passes: 5, on: vec![], growth: 0.3 }
+    remesh::Wish { length, angle: 30.0, turn: 0.0, shortest: 0.1 * length, passes: 5, on: vec![], growth: 0.3, finer: Default::default(), same: None }
 }
 
 /// Six tetrahedra in each cube of a grid, all the same way round, and the outside of it all.
@@ -1165,7 +1288,7 @@ fn slivers_are_not_cut_into_thousands_of_points() {
     guide.pass(&mut w, &Default::default());
     // Four million before the short edges went between rounds of cutting; points that went are counted here too
     assert!(w.points.len() < 200_000, "{} points", w.points.len());
-    let even = remesh::remesh(&s, &wish(0.2));
+    let even = remesh::remesh(&s, &wish(0.2)).unwrap();
     assert!((even.volume() / s.volume() - 1.0).abs() < 0.01, "{}", even.volume());
     assert!(even.edges().values().all(|e| e.len() == 2));
 }
@@ -1174,13 +1297,13 @@ fn slivers_are_not_cut_into_thousands_of_points() {
 fn cubes_do_not_halve_for_nothing_along_a_wall_of_large_triangles() {
     // A box five hundred times as large as the one in its middle. Halving down to the small one's size all along the
     // large one's walls takes minutes.
-    let mut front = remesh::remesh(&skin(1), &wish(0.25));
+    let mut front = remesh::remesh(&skin(1), &wish(0.25)).unwrap();
     let (n, small) = (front.points.len() as u32, front.clone());
     front.points.extend(small.points.iter().map(|p| p.map(|x| 0.5 + (x - 0.5) / 500.0)));
     front.triangles.extend(small.triangles.iter().map(|t| [t[0] + n, t[2] + n, t[1] + n]));
     front.solid.extend(&small.solid);
     let wish = fill::core::Wish { largest: 0.25, growth: 0.3, rows: 0.5 };
-    let core = fill::core::fill(&front, &wish, None, true, &mut front.points.clone()).unwrap();
+    let core = fill::core::fill(&front, &wish, &Default::default(), None, true, &mut front.points.clone()).unwrap();
     assert!(core.cells > 1000, "{}", core.cells);
 }
 
@@ -1188,14 +1311,14 @@ fn cubes_do_not_halve_for_nothing_along_a_wall_of_large_triangles() {
 fn cubes_have_a_closed_outside() {
     let s = skin(1);
     for (length, largest) in [(0.12, 0.1), (0.05, 0.2), (0.04, 0.3)] {
-        let mut front = remesh::remesh(&s, &wish(length));
+        let mut front = remesh::remesh(&s, &wish(length)).unwrap();
         // Finer in one corner, so that cubes of all sizes meet
         for p in &mut front.points {
             *p = p.map(|x| x * (0.4 + 0.6 * x));
         }
         let mut points = front.points.clone();
         let wish = fill::core::Wish { largest, growth: 0.3, rows: 1.0 };
-        let core = fill::core::fill(&front, &wish, None, true, &mut points).unwrap();
+        let core = fill::core::fill(&front, &wish, &Default::default(), None, true, &mut points).unwrap();
         let mut edges: std::collections::HashMap<(u32, u32), i32> = Default::default();
         let mut volume = 0.0;
         for t in &core.triangles {
@@ -1224,11 +1347,11 @@ fn work_shared_out_gives_what_one_core_gives() {
         .collect();
     let mut sorted = list.clone();
     sorted.sort_unstable();
-    let front = remesh::remesh(&skin(1), &wish(0.03));
+    let front = remesh::remesh(&skin(1), &wish(0.03)).unwrap();
     assert!(front.triangles.len() > 8192, "{}", front.triangles.len());
     let cubes = || {
         let mut points = front.points.clone();
-        let core = fill::core::fill(&front, &fill::core::Wish { largest: 0.2, growth: 0.3, rows: 1.0 }, None, true, &mut points).unwrap();
+        let core = fill::core::fill(&front, &fill::core::Wish { largest: 0.2, growth: 0.3, rows: 1.0 }, &Default::default(), None, true, &mut points).unwrap();
         (points, core.triangles, core.inner.sides, core.inner.flat, core.edges)
     };
     let mut seen = vec![];
@@ -1247,7 +1370,7 @@ fn work_shared_out_gives_what_one_core_gives() {
 
 #[test]
 fn a_large_tree_finds_what_a_search_of_all_finds() {
-    let s = remesh::remesh(&skin(1), &wish(0.03));
+    let s = remesh::remesh(&skin(1), &wish(0.03)).unwrap();
     let tree = Tree::new(&s);
     for i in 0..60 {
         let p = [i % 5, i / 5 % 4, i / 20].map(|x| 0.31 * x as f64 - 0.13);
@@ -1287,11 +1410,11 @@ fn tetrahedra_are_read_from_gmsh() {
     b.extend(b"\n$EndElements\n");
     let mut points = places[..4].to_vec();
     let sent = points.clone();
-    assert_eq!(fill::gmsh::read(&b, &mut points, &sent, &[0, 1, 2, 3]).unwrap(), [[0, 1, 2, 3], [0, 2, 1, 4]]);
+    assert_eq!(fill::gmsh::read(&b, &mut points, &sent, &[0, 1, 2, 3], 4).unwrap(), [[0, 1, 2, 3], [0, 2, 1, 4]]);
     assert_eq!(points, places);
     // Cut off anywhere it is refused, not read in part
     for n in 0..b.len() - 14 {
-        assert!(fill::gmsh::read(&b[..n], &mut sent.clone(), &sent, &[0, 1, 2, 3]).is_none(), "{n}");
+        assert!(fill::gmsh::read::<4>(&b[..n], &mut sent.clone(), &sent, &[0, 1, 2, 3], 4).is_none(), "{n}");
     }
 }
 
@@ -1303,8 +1426,8 @@ fn layers_have_the_heights_asked_for() {
     // Where there is less room than equal heights need, all are alike
     assert_eq!(layers::heights(4, 0.01, 0.02), vec![0.005; 4]);
 
-    let front = remesh::remesh(&skin(1), &wish(0.15));
-    let made = layers::grow(&front, &layers::Wish { walls: vec![true; front.names.len()], held: vec![false; front.names.len()], count: 3, first: 0.01, total: 0.04 }).unwrap();
+    let front = remesh::remesh(&skin(1), &wish(0.15)).unwrap();
+    let made = layers::grow(&front, &layers::Wish { walls: vec![Some(layers::How { count: 3, first: 0.01, total: 0.04 }); front.names.len()], held: vec![false; front.names.len()] }, None).unwrap();
     let l = made.layers.as_ref().unwrap();
     assert!(l.share.iter().all(|s| *s == 1.0));
     // A box stays a box, smaller by the thickness on every side
@@ -1314,7 +1437,7 @@ fn layers_have_the_heights_asked_for() {
 
 /// A blade of 37 degrees along its two sharp edges, twisted, in the middle of a box, and how many solids are the blade's.
 fn blade() -> (Surface, usize) {
-    let mut blade = remesh::remesh(&skin(1), &wish(0.1));
+    let mut blade = remesh::remesh(&skin(1), &wish(0.1)).unwrap();
     for p in &mut blade.points {
         let [u, v, z] = p.map(|x| x - 0.5);
         let q = [u + v, 0.33 * (v - u), 1.5 * z];
@@ -1323,7 +1446,7 @@ fn blade() -> (Surface, usize) {
     for t in &mut blade.triangles {
         t.swap(1, 2);
     }
-    let mut room = remesh::remesh(&skin(1), &wish(0.25));
+    let mut room = remesh::remesh(&skin(1), &wish(0.25)).unwrap();
     room.points.iter_mut().for_each(|p| *p = p.map(|x| 8.0 * (x - 0.5)));
     let shift = blade.names.len() as u32;
     room.solid.iter_mut().for_each(|s| *s += shift);
@@ -1336,8 +1459,9 @@ fn blade() -> (Surface, usize) {
 #[test]
 fn layers_go_round_sharp_edges() {
     let (s, own) = blade();
-    let walls: Vec<bool> = (0..s.names.len()).map(|i| i < own).collect();
-    let made = layers::grow(&s, &layers::Wish { held: vec![false; walls.len()], walls, count: 5, first: 0.004, total: 0.03 }).unwrap();
+    let how = layers::How { count: 5, first: 0.004, total: 0.03 };
+    let walls: Vec<_> = (0..s.names.len()).map(|i| (i < own).then_some(how)).collect();
+    let made = layers::grow(&s, &layers::Wish { held: vec![false; walls.len()], walls }, None).unwrap();
     let share = &made.layers.as_ref().unwrap().share;
     let cut = share.iter().filter(|s| **s < 1.0).count();
     assert_eq!(cut, 0, "of {}", share.len());
@@ -1361,9 +1485,10 @@ fn layers_that_end_on_a_sharp_edge_are_not_skewed() {
             *p = turn([p[0].signum(), 0.0, z], [0.0, 0.0, 1.0], z / 1.5);
         }
     }
-    let walls = (0..=end).map(|i| i < own).collect();
+    let how = layers::How { count: 12, first: 0.004, total: 0.2 };
+    let walls = (0..=end).map(|i| (i < own).then_some(how)).collect();
     let ends = (0..=end).map(|i| i == end).collect();
-    let made = layers::grow(&s, &layers::Wish { walls, held: ends, count: 12, first: 0.004, total: 0.2 }).unwrap();
+    let made = layers::grow(&s, &layers::Wish { walls, held: ends }, None).unwrap();
     let l = made.layers.as_ref().unwrap();
     let count = l.columns[0].len() - 1;
     let tets = fill::tets::Tets { corners: vec![], near: vec![] };
@@ -1384,7 +1509,7 @@ fn layers_that_end_on_a_sharp_edge_are_not_skewed() {
 
 #[test]
 fn folded_triangles_are_mended() {
-    let mut s = remesh::remesh(&skin(1), &wish(0.3));
+    let mut s = remesh::remesh(&skin(1), &wish(0.3)).unwrap();
     assert!(folded::folds(&s).is_empty());
     // A point in the middle of a face pulled across one of its neighbours' edges
     let inner = (0..s.points.len()).find(|p| s.points[*p].iter().filter(|x| **x > 0.2 && **x < 0.8).count() == 2).unwrap();
@@ -1401,7 +1526,7 @@ fn folded_triangles_are_mended() {
 
 #[test]
 fn a_surface_is_shown_as_the_outside_of_one_cell() {
-    let s = remesh::remesh(&skin(1), &wish(0.3));
+    let s = remesh::remesh(&skin(1), &wish(0.3)).unwrap();
     let kinds: Vec<String> = s.names.iter().map(|_| "wall".into()).collect();
     let m = fill::only_surface(&s, &kinds);
     assert_eq!((m.n_cells(), m.n_internal(), m.faces.len()), (1, 0, s.triangles.len()));
@@ -1525,8 +1650,8 @@ fn longer_edges_on_an_opening_grow_from_its_rim() {
     }
     for long in [2e-3, 3e-3, 6e-3] {
         let on = vec![(1, long), (2, long)];
-        let wish = remesh::Wish { length: 1e-3, angle: 30.0, turn: 0.0, shortest: 1e-4, passes: 6, on, growth: 0.3 };
-        let new = remesh::remesh(&s, &wish);
+        let wish = remesh::Wish { length: 1e-3, angle: 30.0, turn: 0.0, shortest: 1e-4, passes: 6, on, growth: 0.3, finer: Default::default(), same: None };
+        let new = remesh::remesh(&s, &wish).unwrap();
         assert!(new.edges().values().all(|l| l.len() == 2));
         for t in (0..new.triangles.len()).filter(|t| new.solid[*t] == 0) {
             assert!(unit(new.area(t))[2].abs() < 0.3, "{long}: a triangle of the wall faces along the pipe");
@@ -1666,4 +1791,26 @@ fn pieces_split_one_at_a_time_fit() {
     let once = multiply::Wish { times: 0, dry: true, ..wish };
     assert_eq!(multiply::multiply(&dir.join("new"), &dir, &once, &mut |_| ()).unwrap(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_step_is_closed_without_touching_what_is_near_it() {
+    // A block hovers over the lower half of the top, nearer than half the step is high
+    let h = 0.04;
+    let mut s = stepped(h);
+    let n = s.points.len() as u32;
+    let (low, high) = ([0.2, 1.0 + 0.3 * h, 0.5], [0.9, 1.5, 1.5]);
+    s.points.extend((0..8).map(|i| [0, 1, 2].map(|k| if i >> k & 1 == 0 { low[k] } else { high[k] })));
+    for q in [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]] {
+        s.triangles.extend([[q[0], q[1], q[2]], [q[0], q[2], q[3]]].map(|t: [u32; 3]| t.map(|i| i + n)));
+    }
+    s.solid = vec![0; s.triangles.len()];
+    let whole = |s: &crate::surface::Surface| {
+        let c = crate::surface::check(s);
+        c.open_edges + c.crowded_edges + c.turned_edges + c.crossings.len() + crate::skin::folds(s).len()
+    };
+    assert_eq!(whole(&s), 0);
+    let (new, said) = crate::pinch::pinch(&s, 0.05, 30.0);
+    assert_eq!((whole(&new), said.crossings.len(), said.short, said.thin), (0, 0, 0, 0), "{said:?}");
+    assert!((new.volume() - s.volume()).abs() < 4.0 * h);
 }
