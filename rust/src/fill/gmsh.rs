@@ -37,6 +37,16 @@ fn find(program: &str) -> PathBuf {
     own.ancestors().skip(1).take(8).map(|a| a.join("gmsh").join(&file)).find(|p| p.is_file()).unwrap_or(plain)
 }
 
+// A failed retry must not consume the output of an earlier Gmsh run.
+fn remove_previous_mesh(folder: &Path) -> Result<()> {
+    let path = folder.join("filled.msh");
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot remove previous {}: {e}", path.display())),
+    }
+}
+
 /// The tetrahedra, their new points added to `points`. The shells' triangles are kept as they are.
 pub fn fill(
     folder: &Path,
@@ -99,6 +109,7 @@ pub fn fill(
     // Last, as a Gmsh too old to know it goes no further in here
     script += "Mesh.Reproducible = 1;\n";
     std::fs::write(folder.join("fill.geo"), script).map_err(fail)?;
+    remove_previous_mesh(folder)?;
     let program = find(program);
     let log = Command::new(&program)
         .args(["fill.geo", "-3", "-nt", &par::threads().to_string(), "-o", "filled.msh", "-v", "4"])
@@ -185,4 +196,29 @@ pub fn read(bytes: &[u8], points: &mut Vec<V3>, sent: &[V3], used: &[u32]) -> Op
         }
     }
     Some(tetrahedra)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previous_gmsh_output_cannot_be_reused() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = std::env::temp_dir().join(format!("stokesmesh-gmsh-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let output = folder.join("filled.msh");
+        std::fs::write(&output, b"stale mesh").unwrap();
+        let removed = remove_previous_mesh(&folder);
+        let absent = !output.exists();
+        let missing_ok = remove_previous_mesh(&folder);
+        // An output that cannot be removed must prevent the next run.
+        std::fs::create_dir(&output).unwrap();
+        let blocked = remove_previous_mesh(&folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(removed.is_ok());
+        assert!(absent);
+        assert!(missing_ok.is_ok());
+        assert!(blocked.is_err());
+    }
 }
