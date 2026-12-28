@@ -27,3 +27,33 @@ The opt-in Fluent zone exporter requires mutually exclusive, nonempty OpenFOAM c
 
 ## Tests
 `PYTHONPATH=industrial python -m unittest discover -s industrial/tests -v` (PowerShell: `$env:PYTHONPATH="industrial"`). CAD integration is skipped if optional Gmsh is absent. CI installs it; no license server is used.
+
+## Reusing the upstream test parts
+
+The upstream `tests/make_parts.py`, `tests/run_features.py`, `tests/stacks.py` and
+`tests/run_kinds.py` already provide analytical parts, layer measurements and
+checkMesh comparisons. The industrial pipe regression imports the existing
+rotated pipe generator and reuses the independent ASCII mesh and layer reader.
+It builds tetrahedra, hexcore, polyhedra and poly-hexcore through the Python API
+with five layers (0.004 first height, growth 1.2). It requires a passing
+StokesMesh verdict, positive volumes, less than 0.5% volume error against the
+STL reference, and median layer heights within 4% (matching the upstream
+layer tolerance). It measures complete-layer coverage and records any fallback.
+It checks Fluent ASCII coordinates, cell and face counts, face connectivity,
+orientation and remapped cell zones. The two-fluid-zone case is a synthetic
+even/odd partition, not a physical CHT simulation; mixed-material interfaces
+must be refused while wall/shadow is unimplemented.
+
+```bash
+python -m pip install "./industrial[cad]" numpy
+cargo build --release --locked --manifest-path rust/Cargo.toml
+python industrial/tests/run_examples.py --stokesmesh rust/target/release/stokesmesh --gmsh gmsh --work example-results
+```
+
+Use a new work directory each time. Linux CI runs this end-to-end example and
+publishes the JSON report, logs and Fluent mesh files as an artifact.
+The parser tests run on both Linux and Windows; the real Windows Gmsh CLI
+example is still unqualified. The checks are not a replacement for importing
+the files into licensed Fluent. Additional upstream examples (elbow, wedge,
+gyroid, drilled/core, air/chip/heater, rotor) are covered by the inherited
+suite or are candidates for the next dedicated export/CHT tests.
